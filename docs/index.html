@@ -98,6 +98,45 @@
             <span class="protection-badge" id="motor-latch-value">—</span>
           </div>
         </div>
+
+        <div class="motor-controls" id="motor-controls" aria-label="Motor control commands">
+          <form id="token-form" class="token-row">
+            <label for="control-token-input">Control Token</label>
+            <input
+              id="control-token-input"
+              name="controlToken"
+              type="password"
+              placeholder="Bearer token (stored in sessionStorage only)"
+              autocomplete="off"
+              spellcheck="false"
+            >
+            <button type="submit" id="save-token-btn" class="btn btn-secondary">Set Token</button>
+            <button type="button" id="clear-token-btn" class="btn btn-secondary">Clear</button>
+          </form>
+
+          <div class="control-row">
+            <div class="pwm-slider-wrap">
+              <label for="motor-pwm-slider">Target PWM</label>
+              <input
+                id="motor-pwm-slider"
+                type="range"
+                min="0"
+                max="255"
+                step="1"
+                value="150"
+                disabled
+              >
+              <span class="pwm-target-value" id="motor-pwm-target">150 / 255</span>
+              <button type="button" id="motor-set-pwm-btn" class="btn btn-primary" disabled>Apply PWM</button>
+            </div>
+            <div class="control-actions">
+              <button type="button" id="motor-start-btn" class="btn btn-success" disabled>START</button>
+              <button type="button" id="motor-stop-btn" class="btn btn-danger" disabled>STOP</button>
+            </div>
+          </div>
+
+          <p id="motor-command-feedback" class="command-feedback" role="status" hidden></p>
+        </div>
       </section>
 
       <section class="counts-section card" aria-label="Classification counts">

@@ -1,8 +1,10 @@
 (() => {
   const REFRESH_INTERVAL_MS = 1500;
   const REQUEST_TIMEOUT_MS = 3000;
+  const COMMAND_TIMEOUT_MS = 3500;
   const DEFAULT_STALE_THRESHOLD_MS = 5000;
   const STORAGE_KEY = "edgeguard_api_base";
+  const TOKEN_STORAGE_KEY = "edgeguard_control_token";
   const VALID_MOTOR_STATUSES = new Set(["RUNNING", "OFF"]);
   const VALID_PROTECTION_STATES = new Set(["NORMAL", "WARNING", "ABNORMAL", "SENSOR_FAULT"]);
 
@@ -31,6 +33,15 @@
     motorPwmValue: document.getElementById("motor-pwm-value"),
     motorLatchTile: document.getElementById("motor-latch-tile"),
     motorLatchValue: document.getElementById("motor-latch-value"),
+    tokenForm: document.getElementById("token-form"),
+    controlTokenInput: document.getElementById("control-token-input"),
+    clearTokenBtn: document.getElementById("clear-token-btn"),
+    motorPwmSlider: document.getElementById("motor-pwm-slider"),
+    motorPwmTarget: document.getElementById("motor-pwm-target"),
+    motorSetPwmBtn: document.getElementById("motor-set-pwm-btn"),
+    motorStartBtn: document.getElementById("motor-start-btn"),
+    motorStopBtn: document.getElementById("motor-stop-btn"),
+    motorCommandFeedback: document.getElementById("motor-command-feedback"),
     countBaseline: document.getElementById("count-baseline"),
     countNormal: document.getElementById("count-normal"),
     countAbnormal: document.getElementById("count-abnormal"),
@@ -42,6 +53,12 @@
   let inFlight = false;
   let hasSuccessfulData = false;
   let hasMotorStatus = false;
+  let backendOnline = false;
+  let motorStatusStale = true;
+  let activeCommandType = null;
+  let activeCommandController = null;
+  let commandGeneration = 0;
+  let sliderInitialized = false;
   let lastReadingTimestampMs = null;
 
   function normalizeBaseUrl(raw) {
@@ -95,6 +112,57 @@
   const staleThresholdMs = resolveStaleThresholdMs();
   let apiBase = resolveInitialApiBase();
   elements.apiInput.value = apiBase;
+
+  function getControlToken() {
+    try {
+      const raw = sessionStorage.getItem(TOKEN_STORAGE_KEY);
+      return typeof raw === "string" ? raw.trim() : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function setControlToken(raw) {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    try {
+      if (!trimmed) {
+        sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+      } else {
+        sessionStorage.setItem(TOKEN_STORAGE_KEY, trimmed);
+      }
+    } catch {
+      // Ignore sessionStorage failures in restricted browser modes.
+    }
+    return trimmed;
+  }
+
+  function showCommandFeedback(message, variant = "neutral") {
+    const el = elements.motorCommandFeedback;
+    if (!message) {
+      el.hidden = true;
+      el.textContent = "";
+      el.classList.remove("feedback-success", "feedback-error");
+      return;
+    }
+    el.hidden = false;
+    el.textContent = message;
+    el.classList.toggle("feedback-success", variant === "success");
+    el.classList.toggle("feedback-error", variant === "error");
+  }
+
+  function updateMotorControlsAvailability() {
+    const hasValidUrl = Boolean(apiBase) && !(window.location.protocol === "https:" && apiBase.startsWith("http://"));
+    const hasToken = getControlToken().length > 0;
+    const baseReady = hasValidUrl && backendOnline && hasMotorStatus && !motorStatusStale && hasToken;
+    const anyInFlight = activeCommandType !== null;
+    elements.motorPwmSlider.disabled = !(baseReady && !anyInFlight);
+    elements.motorSetPwmBtn.disabled = !(baseReady && !anyInFlight);
+    elements.motorStartBtn.disabled = !(baseReady && !anyInFlight);
+    elements.motorStopBtn.disabled = !(baseReady && activeCommandType !== "STOP");
+  }
+
+  elements.controlTokenInput.value = getControlToken();
+  updateMotorControlsAvailability();
 
   function showNotice(message, isError = false) {
     if (!message) {
@@ -264,6 +332,7 @@
   function renderMotorProtection(motor, updatedAtRaw, backendConnected) {
     if (!motor || typeof motor !== "object") {
       hasMotorStatus = false;
+      motorStatusStale = true;
       elements.motorSection.dataset.stale = "false";
       elements.motorNote.textContent = "Waiting for motor telemetry";
       elements.motorStatusValue.textContent = "—";
@@ -274,6 +343,7 @@
       elements.motorPwmTile.dataset.state = "waiting";
       elements.motorLatchValue.textContent = "—";
       elements.motorLatchTile.dataset.state = "waiting";
+      updateMotorControlsAvailability();
       return;
     }
 
@@ -299,6 +369,11 @@
     const validPwm = typeof motor.pwm === "number" && Number.isInteger(motor.pwm) && motor.pwm >= 0 && motor.pwm <= 255;
     elements.motorPwmValue.textContent = validPwm ? `${motor.pwm} / 255` : "—";
     elements.motorPwmTile.dataset.state = "neutral";
+    if (!sliderInitialized && validPwm && motor.pwm > 0) {
+      elements.motorPwmSlider.value = String(motor.pwm);
+      elements.motorPwmTarget.textContent = `${motor.pwm} / 255`;
+      sliderInitialized = true;
+    }
 
     if (typeof motor.latched === "boolean") {
       elements.motorLatchValue.textContent = motor.latched ? "ACTIVE" : "CLEAR";
@@ -309,26 +384,33 @@
     }
 
     if (!backendConnected) {
+      motorStatusStale = true;
       elements.motorSection.dataset.stale = "true";
       elements.motorNote.textContent = "Stale — backend disconnected (last known state)";
+      updateMotorControlsAvailability();
       return;
     }
 
     const updatedAtMs = parseTimestampMs(updatedAtRaw);
     if (updatedAtMs === null) {
+      motorStatusStale = true;
       elements.motorSection.dataset.stale = "true";
       elements.motorNote.textContent = "Stale — motor status timestamp unavailable";
+      updateMotorControlsAvailability();
       return;
     }
 
     const ageMs = Date.now() - updatedAtMs;
     if (ageMs > staleThresholdMs) {
+      motorStatusStale = true;
       elements.motorSection.dataset.stale = "true";
       elements.motorNote.textContent = `Stale — motor status delayed (${Math.round(ageMs / 1000)}s)`;
     } else {
+      motorStatusStale = false;
       elements.motorSection.dataset.stale = "false";
       elements.motorNote.textContent = "Live from ESP32 controller";
     }
+    updateMotorControlsAvailability();
   }
 
   function renderDashboard(live, readings, topEvents, counts) {
@@ -381,8 +463,10 @@
     }
 
     if (!apiBase) {
+      backendOnline = false;
       setBackendStatus("offline", "NOT CONFIGURED");
       setEsp32Status("waiting", "WAITING FOR DATA");
+      updateMotorControlsAvailability();
       showNotice(
         "Backend API URL is not configured. Enter your HTTPS backend URL above (e.g., ?api=https://your-host) or run locally on http://localhost:8080.",
         false
@@ -395,7 +479,9 @@
     }
 
     if (window.location.protocol === "https:" && apiBase.startsWith("http://")) {
+      backendOnline = false;
       setBackendStatus("offline", "BLOCKED (HTTP)");
+      updateMotorControlsAvailability();
       showNotice(
         "Mixed-content restriction: this HTTPS page cannot call a plain http:// backend. Configure an https:// backend URL.",
         true
@@ -417,18 +503,22 @@
         fetchJson("/api/counts"),
       ]);
 
+      backendOnline = true;
       setBackendStatus("online", "CONNECTED");
       showNotice("");
       renderDashboard(live, readings, topEvents, counts);
     } catch (err) {
+      backendOnline = false;
       setBackendStatus("offline", "DISCONNECTED");
       if (lastReadingTimestampMs !== null) {
         setEsp32Status("stale", "STALE (BACKEND OFFLINE)");
       }
       if (hasMotorStatus) {
+        motorStatusStale = true;
         elements.motorSection.dataset.stale = "true";
         elements.motorNote.textContent = "Stale — backend disconnected (last known state)";
       }
+      updateMotorControlsAvailability();
       showNotice(
         `Unable to reach backend at ${apiBase} (${err.message}). Retaining last known values and retrying…`,
         true
@@ -453,6 +543,155 @@
     elements.apiInput.value = apiBase;
     localStorage.setItem(STORAGE_KEY, apiBase);
     refreshDashboard();
+  });
+
+  async function sendMotorCommand(type, pwm) {
+    if (activeCommandType === "STOP") {
+      return;
+    }
+    if (activeCommandType !== null && type !== "STOP") {
+      return;
+    }
+    const token = getControlToken();
+    if (!apiBase || !backendOnline || !hasMotorStatus || motorStatusStale || !token) {
+      updateMotorControlsAvailability();
+      showCommandFeedback("Command blocked: backend, telemetry, or token unavailable.", "error");
+      return;
+    }
+
+    const payload = { type };
+    if (type === "SET_PWM") {
+      if (!Number.isInteger(pwm) || pwm < 0 || pwm > 255) {
+        showCommandFeedback("Invalid PWM: must be an integer between 0 and 255.", "error");
+        return;
+      }
+      payload.pwm = pwm;
+    }
+
+    if (type === "STOP" && activeCommandController) {
+      activeCommandController.abort();
+    }
+
+    const myGeneration = ++commandGeneration;
+    const controller = new AbortController();
+    activeCommandType = type;
+    activeCommandController = controller;
+    updateMotorControlsAvailability();
+    showCommandFeedback(`Sending ${type}…`, "neutral");
+
+    const timer = setTimeout(() => controller.abort(), COMMAND_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${apiBase}/api/motor/command`, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+
+      if (myGeneration !== commandGeneration) {
+        return;
+      }
+
+      let data = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
+
+      if (myGeneration !== commandGeneration) {
+        return;
+      }
+
+      if (!response.ok) {
+        const errMsg = typeof data?.error === "string" && data.error ? data.error : `HTTP ${response.status}`;
+        showCommandFeedback(`Command failed (${response.status}): ${errMsg}`, "error");
+        return;
+      }
+
+      if (data?.accepted === true) {
+        if (
+          type === "SET_PWM" &&
+          typeof data.requestedPwm === "number" &&
+          Number.isInteger(data.requestedPwm) &&
+          data.requestedPwm >= 0 &&
+          data.requestedPwm <= 255
+        ) {
+          elements.motorPwmSlider.value = String(data.requestedPwm);
+          elements.motorPwmTarget.textContent = `${data.requestedPwm} / 255`;
+          sliderInitialized = true;
+        }
+        const appliedPwm = data.motorStatus?.pwm ?? "—";
+        const reqPwm = data.requestedPwm ?? "—";
+        showCommandFeedback(
+          `ACK #${data.seq ?? "—"} ACCEPTED (${data.reason ?? "ok"}) · Applied ${appliedPwm}/255 · Requested ${reqPwm}/255`,
+          "success"
+        );
+      } else {
+        showCommandFeedback(
+          `ACK #${data?.seq ?? "—"} REJECTED: ${data?.reason ?? "rejected"}`,
+          "error"
+        );
+      }
+
+      if (data?.motorStatus && typeof data.motorStatus === "object") {
+        renderMotorProtection(data.motorStatus, Date.now(), true);
+      }
+      refreshDashboard();
+    } catch (err) {
+      if (myGeneration !== commandGeneration) {
+        return;
+      }
+      const reason = err?.name === "AbortError" ? "Request timed out" : (err?.message || "Network error");
+      showCommandFeedback(`Command error: ${reason}`, "error");
+    } finally {
+      clearTimeout(timer);
+      if (myGeneration === commandGeneration) {
+        activeCommandType = null;
+        activeCommandController = null;
+        updateMotorControlsAvailability();
+      }
+    }
+  }
+
+  elements.tokenForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const saved = setControlToken(elements.controlTokenInput.value);
+    elements.controlTokenInput.value = saved;
+    updateMotorControlsAvailability();
+    showCommandFeedback(
+      saved ? "Control token saved in sessionStorage for this tab." : "Control token cleared.",
+      "neutral"
+    );
+  });
+
+  elements.clearTokenBtn.addEventListener("click", () => {
+    setControlToken("");
+    elements.controlTokenInput.value = "";
+    updateMotorControlsAvailability();
+    showCommandFeedback("Control token cleared.", "neutral");
+  });
+
+  elements.motorPwmSlider.addEventListener("input", () => {
+    const val = Number(elements.motorPwmSlider.value);
+    elements.motorPwmTarget.textContent = Number.isInteger(val) ? `${val} / 255` : "—";
+  });
+
+  elements.motorSetPwmBtn.addEventListener("click", () => {
+    const val = Number(elements.motorPwmSlider.value);
+    sendMotorCommand("SET_PWM", val);
+  });
+
+  elements.motorStartBtn.addEventListener("click", () => {
+    sendMotorCommand("START");
+  });
+
+  elements.motorStopBtn.addEventListener("click", () => {
+    sendMotorCommand("STOP");
   });
 
   elements.refreshBtn.addEventListener("click", () => {

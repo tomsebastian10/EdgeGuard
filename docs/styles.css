@@ -204,6 +204,32 @@ h1 {
   border-color: var(--accent);
 }
 
+.btn-success {
+  background: #15803d;
+  border-color: #166534;
+  color: #ffffff;
+}
+
+.btn-success:hover {
+  background: #166534;
+}
+
+.btn-danger {
+  background: #b91c1c;
+  border-color: #991b1b;
+  color: #ffffff;
+}
+
+.btn-danger:hover {
+  background: #991b1b;
+}
+
+.btn:disabled,
+input:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .notice {
   margin: 10px 0 0;
   padding: 8px 12px;
@@ -511,4 +537,106 @@ tbody tr.empty-row td {
   .status-pill {
     flex: 1 1 140px;
   }
+  .control-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .control-actions {
+    justify-content: flex-end;
+  }
+}
+
+.motor-controls {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.token-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.token-row label,
+.pwm-slider-wrap label {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.token-row input {
+  flex: 1 1 240px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.84rem;
+}
+
+.token-row input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.control-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pwm-slider-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 320px;
+}
+
+.pwm-slider-wrap input[type="range"] {
+  flex: 1 1 140px;
+  accent-color: var(--accent);
+}
+
+.pwm-target-value {
+  font-family: var(--mono);
+  font-size: 0.85rem;
+  min-width: 72px;
+  color: var(--text);
+}
+
+.control-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.command-feedback {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 0.84rem;
+  font-family: var(--mono);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.command-feedback.feedback-success {
+  background: var(--normal-bg);
+  border-color: rgba(34, 197, 94, 0.45);
+  color: #bbf7d0;
+}
+
+.command-feedback.feedback-error {
+  background: var(--abnormal-bg);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fecaca;
 }
