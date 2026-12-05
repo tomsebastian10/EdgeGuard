@@ -1,6 +1,7 @@
 package com.edgeguard.web;
 
 import com.edgeguard.model.ClassificationEvent;
+import com.edgeguard.model.CommandAck;
 import com.edgeguard.model.MotorProtectionStatus;
 import com.edgeguard.model.MotorProtectionStatus.MotorStatus;
 import com.edgeguard.model.MotorProtectionStatus.ProtectionState;
@@ -76,6 +77,25 @@ class JsonSerializerTest {
     void escapesJsonErrorStringsSafely() {
         String json = JsonSerializer.error("Bad \"param\"\nline\\1");
         assertEquals("{\"error\":\"Bad \\\"param\\\"\\nline\\\\1\"}", json);
+    }
+
+    @Test
+    void serializesAcceptedAndRejectedCommandAck() {
+        MotorProtectionStatus status = new MotorProtectionStatus(
+                MotorStatus.RUNNING, ProtectionState.NORMAL, 180, false);
+        CommandAck ack = new CommandAck(9L, true, "ok", status, 180);
+        assertEquals(
+                "{\"seq\":9,\"accepted\":true,\"reason\":\"ok\",\"requestedPwm\":180,"
+                        + "\"motorStatus\":{\"motorStatus\":\"RUNNING\",\"protectionState\":\"NORMAL\",\"pwm\":180,\"latched\":false}}",
+                JsonSerializer.toJson(ack));
+
+        MotorProtectionStatus latched = new MotorProtectionStatus(
+                MotorStatus.OFF, ProtectionState.ABNORMAL, 0, true);
+        CommandAck rejected = new CommandAck(10L, false, "latched", latched, 150);
+        assertEquals(
+                "{\"seq\":10,\"accepted\":false,\"reason\":\"latched\",\"requestedPwm\":150,"
+                        + "\"motorStatus\":{\"motorStatus\":\"OFF\",\"protectionState\":\"ABNORMAL\",\"pwm\":0,\"latched\":true}}",
+                JsonSerializer.toJson(rejected));
     }
 }
 

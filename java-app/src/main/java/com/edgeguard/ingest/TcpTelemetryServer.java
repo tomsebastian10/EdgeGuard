@@ -1,24 +1,32 @@
 package com.edgeguard.ingest;
 
+import com.edgeguard.model.CommandAck;
+import com.edgeguard.model.MotorCommand;
 import com.edgeguard.model.MotorProtectionStatus;
 import com.edgeguard.model.TelemetryPacket;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -49,12 +57,29 @@ public final class TcpTelemetryServer implements AutoCloseable {
     private final int socketReadTimeoutMs;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private final Set<Socket> activeClients = ConcurrentHashMap.newKeySet();
+    private final AtomicLong identificationSeq = new AtomicLong(0L);
+    private final Map<Socket, ClientSession> activeClients = new ConcurrentHashMap<>();
+    private final Map<Long, PendingAck> pendingAcks = new ConcurrentHashMap<>();
     private final Object clientGate = new Object();
 
+    private volatile ClientSession latestSession;
     private volatile ServerSocket serverSocket;
     private volatile ExecutorService clientExecutor;
     private volatile Thread acceptThread;
+
+    private record PendingAck(ClientSession session, CompletableFuture<CommandAck> future) {
+    }
+
+    private static final class ClientSession {
+        final Socket socket;
+        final Object writeLock = new Object();
+        volatile boolean identified;
+        volatile long identifiedOrder;
+
+        ClientSession(Socket socket) {
+            this.socket = socket;
+        }
+    }
 
     public TcpTelemetryServer(TelemetryParser parser, TelemetryListener listener) {
         this(DEFAULT_BIND_ADDRESS, DEFAULT_PORT, parser, listener);
@@ -168,6 +193,71 @@ public final class TcpTelemetryServer implements AutoCloseable {
         return maxClients;
     }
 
+    public int getPendingCommandCount() {
+        return pendingAcks.size();
+    }
+
+    /**
+     * Sends a {@link MotorCommand} to the active ESP32 client over TCP and waits for the
+     * sequence-correlated {@link CommandAck}.
+     */
+    public CommandAck sendCommand(MotorCommand command, Duration timeout)
+            throws IOException, TimeoutException {
+        Objects.requireNonNull(command, "command must not be null");
+        Objects.requireNonNull(timeout, "timeout must not be null");
+        if (timeout.isNegative() || timeout.isZero()) {
+            throw new IllegalArgumentException("timeout must be positive: " + timeout);
+        }
+        if (!running.get()) {
+            throw new IOException("TcpTelemetryServer is not running");
+        }
+
+        ClientSession session;
+        synchronized (clientGate) {
+            session = this.latestSession;
+            if (session == null || !session.identified || session.socket.isClosed()) {
+                session = selectMostRecentIdentifiedSession();
+                this.latestSession = session;
+            }
+        }
+        if (session == null || !session.identified || session.socket.isClosed()) {
+            throw new IOException("No identified ESP32 client connected");
+        }
+
+        CompletableFuture<CommandAck> future = new CompletableFuture<>();
+        PendingAck pending = new PendingAck(session, future);
+        if (pendingAcks.putIfAbsent(command.seq(), pending) != null) {
+            throw new IllegalStateException("Duplicate pending command seq: " + command.seq());
+        }
+
+        try {
+            byte[] bytes = command.toWireLine().getBytes(StandardCharsets.UTF_8);
+            synchronized (session.writeLock) {
+                if (session.socket.isClosed() || activeClients.get(session.socket) != session) {
+                    throw new IOException("ESP32 client disconnected");
+                }
+                OutputStream out = session.socket.getOutputStream();
+                out.write(bytes);
+                out.flush();
+            }
+            return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (IOException e) {
+            closeQuietly(session.socket);
+            throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted waiting for command ACK seq=" + command.seq(), e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof IOException ioEx) {
+                throw ioEx;
+            }
+            throw new IOException("Command ACK failed for seq=" + command.seq(), cause);
+        } finally {
+            pendingAcks.remove(command.seq(), pending);
+        }
+    }
+
     private void acceptLoop() {
         ServerSocket socket = this.serverSocket;
         while (running.get() && socket != null && !socket.isClosed()) {
@@ -177,23 +267,23 @@ public final class TcpTelemetryServer implements AutoCloseable {
                     closeQuietly(clientSocket);
                     break;
                 }
-                boolean accepted;
+                ClientSession acceptedSession = null;
                 synchronized (clientGate) {
-                    if (activeClients.size() >= maxClients) {
-                        accepted = false;
-                    } else {
-                        activeClients.add(clientSocket);
-                        accepted = true;
+                    if (activeClients.size() < maxClients) {
+                        ClientSession session = new ClientSession(clientSocket);
+                        activeClients.put(clientSocket, session);
+                        acceptedSession = session;
                     }
                 }
-                if (!accepted) {
+                if (acceptedSession == null) {
                     LOGGER.log(Level.WARNING,
                             "Rejecting TCP client {0}: max concurrent clients ({1}) reached",
                             new Object[]{String.valueOf(clientSocket.getRemoteSocketAddress()), String.valueOf(maxClients)});
                     closeQuietly(clientSocket);
                     continue;
                 }
-                clientExecutor.execute(() -> handleClient(clientSocket));
+                final ClientSession clientSession = acceptedSession;
+                clientExecutor.execute(() -> handleClient(clientSocket, clientSession));
             } catch (SocketException e) {
                 if (running.get()) {
                     LOGGER.log(Level.WARNING, "Socket error in accept loop", e);
@@ -206,7 +296,7 @@ public final class TcpTelemetryServer implements AutoCloseable {
         }
     }
 
-    private void handleClient(Socket clientSocket) {
+    private void handleClient(Socket clientSocket, ClientSession session) {
         String remoteAddress = String.valueOf(clientSocket.getRemoteSocketAddress());
         LOGGER.log(Level.FINE, "Client connected: {0}", remoteAddress);
         try (clientSocket;
@@ -237,7 +327,7 @@ public final class TcpTelemetryServer implements AutoCloseable {
                 if (line.isBlank()) {
                     continue;
                 }
-                processLine(line, remoteAddress);
+                processLine(session, line, remoteAddress);
             }
         } catch (SocketTimeoutException e) {
             if (running.get()) {
@@ -251,8 +341,12 @@ public final class TcpTelemetryServer implements AutoCloseable {
             }
         } finally {
             synchronized (clientGate) {
-                activeClients.remove(clientSocket);
+                ClientSession removed = activeClients.remove(clientSocket);
+                if (removed != null && removed == latestSession) {
+                    latestSession = selectMostRecentIdentifiedSession();
+                }
             }
+            failPendingAcksForSession(session, "ESP32 client disconnected");
             LOGGER.log(Level.FINE, "Client disconnected: {0}", remoteAddress);
         }
     }
@@ -314,7 +408,38 @@ public final class TcpTelemetryServer implements AutoCloseable {
         }
     }
 
-    private void processLine(String line, String remoteAddress) {
+    private void processLine(ClientSession session, String line, String remoteAddress) {
+        if (parser instanceof CsvTelemetryParser csvParser && csvParser.isAckFrame(line)) {
+            final CommandAck ack;
+            try {
+                ack = csvParser.parseAckFrame(line);
+            } catch (TelemetryParseException e) {
+                LOGGER.log(Level.WARNING, "Malformed ACK frame from {0}: {1}",
+                        new Object[]{remoteAddress, e.getMessage()});
+                return;
+            }
+            PendingAck pending = pendingAcks.get(ack.seq());
+            if (pending == null) {
+                LOGGER.log(Level.FINE, "Received unmatched/late ACK seq={0} from {1}",
+                        new Object[]{String.valueOf(ack.seq()), remoteAddress});
+                return;
+            }
+            if (pending.session() != session) {
+                LOGGER.log(Level.WARNING,
+                        "Ignoring cross-client ACK seq={0} from {1}; expected originating ESP32 session {2}",
+                        new Object[]{
+                                String.valueOf(ack.seq()),
+                                remoteAddress,
+                                String.valueOf(pending.session().socket.getRemoteSocketAddress())
+                        });
+                return;
+            }
+            if (pendingAcks.remove(ack.seq(), pending)) {
+                pending.future().complete(ack);
+            }
+            return;
+        }
+
         if (parser instanceof CsvTelemetryParser csvParser && csvParser.isStatusFrame(line)) {
             final MotorProtectionStatus status;
             try {
@@ -324,6 +449,7 @@ public final class TcpTelemetryServer implements AutoCloseable {
                         new Object[]{remoteAddress, e.getMessage()});
                 return;
             }
+            markSessionIdentified(session);
             try {
                 statusListener.accept(status);
             } catch (RuntimeException e) {
@@ -341,11 +467,33 @@ public final class TcpTelemetryServer implements AutoCloseable {
             return;
         }
 
+        markSessionIdentified(session);
         try {
             listener.onTelemetry(packet);
         } catch (RuntimeException e) {
             LOGGER.log(Level.SEVERE, "Telemetry listener failed for packet from " + remoteAddress, e);
         }
+    }
+
+    private void markSessionIdentified(ClientSession session) {
+        synchronized (clientGate) {
+            if (activeClients.get(session.socket) == session && !session.socket.isClosed()) {
+                session.identified = true;
+                session.identifiedOrder = identificationSeq.incrementAndGet();
+                this.latestSession = session;
+            }
+        }
+    }
+
+    private ClientSession selectMostRecentIdentifiedSession() {
+        ClientSession best = null;
+        for (ClientSession candidate : activeClients.values()) {
+            if (candidate.identified && !candidate.socket.isClosed()
+                    && (best == null || candidate.identifiedOrder > best.identifiedOrder)) {
+                best = candidate;
+            }
+        }
+        return best;
     }
 
     @Override
@@ -355,10 +503,14 @@ public final class TcpTelemetryServer implements AutoCloseable {
         }
 
         closeQuietly(serverSocket);
-        for (Socket client : activeClients) {
-            closeQuietly(client);
+        synchronized (clientGate) {
+            for (Socket client : activeClients.keySet()) {
+                closeQuietly(client);
+            }
+            activeClients.clear();
+            latestSession = null;
         }
-        activeClients.clear();
+        failAllPendingAcks("TcpTelemetryServer stopped");
 
         ExecutorService executor = this.clientExecutor;
         if (executor != null) {
@@ -380,6 +532,26 @@ public final class TcpTelemetryServer implements AutoCloseable {
         }
 
         LOGGER.info("EdgeGuard TCP server stopped");
+    }
+
+    private void failPendingAcksForSession(ClientSession session, String reason) {
+        IOException error = new IOException(reason);
+        for (Map.Entry<Long, PendingAck> entry : pendingAcks.entrySet()) {
+            PendingAck pending = entry.getValue();
+            if (pending.session() == session && pendingAcks.remove(entry.getKey(), pending)) {
+                pending.future().completeExceptionally(error);
+            }
+        }
+    }
+
+    private void failAllPendingAcks(String reason) {
+        IOException error = new IOException(reason);
+        for (Map.Entry<Long, PendingAck> entry : pendingAcks.entrySet()) {
+            PendingAck pending = entry.getValue();
+            if (pendingAcks.remove(entry.getKey(), pending)) {
+                pending.future().completeExceptionally(error);
+            }
+        }
     }
 
     private static void closeQuietly(AutoCloseable closeable) {

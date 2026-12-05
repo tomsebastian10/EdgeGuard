@@ -1,5 +1,6 @@
 package com.edgeguard.ingest;
 
+import com.edgeguard.model.CommandAck;
 import com.edgeguard.model.MotorProtectionStatus;
 import com.edgeguard.model.MotorProtectionStatus.MotorStatus;
 import com.edgeguard.model.MotorProtectionStatus.ProtectionState;
@@ -166,6 +167,54 @@ class CsvTelemetryParserTest {
     })
     void rejectsInvalidStatusFrames(String invalidStatus) {
         assertThrows(TelemetryParseException.class, () -> parser.parseStatusFrame(invalidStatus));
+    }
+
+    @Test
+    void parsesValidAckFrames() throws TelemetryParseException {
+        assertTrue(parser.isAckFrame("ACK,1,ACCEPTED,ok,RUNNING,NORMAL,150,150,0"));
+        assertFalse(parser.isAckFrame("STATUS,100,OFF,NORMAL,0,0"));
+
+        CommandAck accepted = parser.parseAckFrame("ACK,1,ACCEPTED,ok,RUNNING,NORMAL,150,180,0");
+        assertEquals(1L, accepted.seq());
+        assertTrue(accepted.accepted());
+        assertEquals("ok", accepted.reason());
+        assertEquals(MotorStatus.RUNNING, accepted.motorStatus().motorStatus());
+        assertEquals(ProtectionState.NORMAL, accepted.motorStatus().protectionState());
+        assertEquals(150, accepted.motorStatus().pwm());
+        assertEquals(180, accepted.requestedPwm());
+        assertFalse(accepted.motorStatus().latched());
+
+        CommandAck rejected = parser.parseAckFrame("ACK,42,REJECTED,protection_latched,OFF,ABNORMAL,0,255,true\r");
+        assertEquals(42L, rejected.seq());
+        assertFalse(rejected.accepted());
+        assertEquals("protection_latched", rejected.reason());
+        assertEquals(0, rejected.motorStatus().pwm());
+        assertEquals(255, rejected.requestedPwm());
+        assertTrue(rejected.motorStatus().latched());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "",
+            "   ",
+            "BAD,1,ACCEPTED,ok,RUNNING,NORMAL,150,150,0",
+            "ACK,1,ACCEPTED,ok,RUNNING,NORMAL,150,150",
+            "ACK,1,ACCEPTED,ok,RUNNING,NORMAL,150,150,0,extra",
+            "ACK,0,ACCEPTED,ok,RUNNING,NORMAL,150,150,0",
+            "ACK,-1,ACCEPTED,ok,RUNNING,NORMAL,150,150,0",
+            "ACK,abc,ACCEPTED,ok,RUNNING,NORMAL,150,150,0",
+            "ACK,1,UNKNOWN,ok,RUNNING,NORMAL,150,150,0",
+            "ACK,1,ACCEPTED, ,RUNNING,NORMAL,150,150,0",
+            "ACK,1,ACCEPTED,ok,BROKEN,NORMAL,150,150,0",
+            "ACK,1,ACCEPTED,ok,RUNNING,UNKNOWN,150,150,0",
+            "ACK,1,ACCEPTED,ok,RUNNING,NORMAL,-1,150,0",
+            "ACK,1,ACCEPTED,ok,RUNNING,NORMAL,256,150,0",
+            "ACK,1,ACCEPTED,ok,RUNNING,NORMAL,150,-1,0",
+            "ACK,1,ACCEPTED,ok,RUNNING,NORMAL,150,256,0",
+            "ACK,1,ACCEPTED,ok,RUNNING,NORMAL,150,150,maybe"
+    })
+    void rejectsInvalidAckFrames(String invalidAck) {
+        assertThrows(TelemetryParseException.class, () -> parser.parseAckFrame(invalidAck));
     }
 }
 

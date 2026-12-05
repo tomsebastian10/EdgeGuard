@@ -12,7 +12,8 @@ import java.util.Objects;
 public record WebConfig(
         String bindAddress,
         int port,
-        List<String> allowedOrigins
+        List<String> allowedOrigins,
+        String controlToken
 ) {
     public static final String DEFAULT_BIND_ADDRESS = "0.0.0.0";
     public static final int DEFAULT_PORT = 8080;
@@ -26,6 +27,11 @@ public record WebConfig(
     public static final String ENV_HTTP_BIND = "EDGEGUARD_HTTP_BIND";
     public static final String ENV_HTTP_PORT = "EDGEGUARD_HTTP_PORT";
     public static final String ENV_CORS_ORIGINS = "EDGEGUARD_CORS_ORIGINS";
+    public static final String ENV_CONTROL_TOKEN = "EDGEGUARD_CONTROL_TOKEN";
+
+    public WebConfig(String bindAddress, int port, List<String> allowedOrigins) {
+        this(bindAddress, port, allowedOrigins, null);
+    }
 
     public WebConfig {
         Objects.requireNonNull(bindAddress, "bindAddress must not be null");
@@ -49,6 +55,17 @@ public record WebConfig(
             throw new IllegalArgumentException("allowedOrigins must contain at least one origin");
         }
         allowedOrigins = List.copyOf(normalized);
+
+        controlToken = (controlToken != null && !controlToken.isBlank()) ? controlToken.trim() : null;
+    }
+
+    @Override
+    public String toString() {
+        return "WebConfig[bindAddress=" + bindAddress
+                + ", port=" + port
+                + ", allowedOrigins=" + allowedOrigins
+                + ", controlToken=" + (controlToken != null ? "[REDACTED]" : "null")
+                + "]";
     }
 
     public static WebConfig loadPermissive(String[] args) {
@@ -66,6 +83,7 @@ public record WebConfig(
         String bindAddress = DEFAULT_BIND_ADDRESS;
         int port = DEFAULT_PORT;
         List<String> origins = DEFAULT_ALLOWED_ORIGINS;
+        String controlToken = env.get(ENV_CONTROL_TOKEN);
 
         String envBind = env.get(ENV_HTTP_BIND);
         if (envBind != null && !envBind.isBlank()) {
@@ -120,7 +138,7 @@ public record WebConfig(
             }
         }
 
-        return new WebConfig(bindAddress, port, origins);
+        return new WebConfig(bindAddress, port, origins, controlToken);
     }
 
     private static boolean isKnownFlag(String key) {

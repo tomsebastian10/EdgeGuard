@@ -1,7 +1,13 @@
 #include <Wire.h>
 #include <WiFi.h>
+#include <lwip/sockets.h>
+#include <errno.h>
 #include <math.h>
 #include "secrets.h"
+
+#undef connect
+#undef write
+#undef read
 
 // Set to 0 to disable Serial protection simulation commands for deployment builds
 #define ENABLE_PROTECTION_SIMULATION 1
@@ -19,6 +25,8 @@ const int MOTOR_PWM_NORMAL = 150;
 const int MOTOR_PWM_WARNING = 95;
 const int MOTOR_PWM_STOP = 0;
 const uint32_t SENSOR_FAULT_TIMEOUT_MS = 500;
+const size_t TCP_CMD_BUF_SIZE = 96;
+const size_t TCP_MAX_RX_BYTES_PER_LOOP = 256;
 
 enum ProtectionState {
   PROT_NORMAL = 0,
@@ -57,6 +65,7 @@ bool motorEnabled = false;
 bool protectionLatched = false;
 int consecutiveAbnormal = 0;
 int currentMotorPwm = 0;
+int requestedMotorPwm = MOTOR_PWM_NORMAL;
 bool simMode = false;
 bool simSensorFault = false;
 bool hasEverReadValidSample = false;
@@ -65,11 +74,178 @@ uint32_t lastValidSampleMs = 0;
 
 const uint32_t WIFI_CONNECT_TIMEOUT_MS = 5000;
 const uint32_t TCP_CONNECT_TIMEOUT_MS = 1500;
-const uint32_t TCP_WRITE_TIMEOUT_S = 1;
 const uint32_t TCP_RECONNECT_COOLDOWN_MS = 3000;
+const uint32_t TCP_TELEMETRY_WRITE_DEADLINE_MS = 50;
+const uint32_t TCP_ACK_WRITE_DEADLINE_MS = 20;
+
+enum TcpConnState {
+  TCP_DISCONNECTED = 0,
+  TCP_CONNECTING = 1,
+  TCP_CONNECTED = 2
+};
 
 WiFiClient tcpClient;
+TcpConnState tcpConnState = TCP_DISCONNECTED;
+int pendingConnectFd = -1;
+uint32_t tcpConnectStartMs = 0;
 uint32_t lastTcpAttemptMs = 0;
+char tcpRxBuf[TCP_CMD_BUF_SIZE];
+size_t tcpRxLen = 0;
+bool tcpRxOverflow = false;
+bool hasLastCmdSeq = false;
+uint32_t lastHandledCmdSeq = 0;
+
+void resetTcpCommandState() {
+  tcpRxLen = 0;
+  tcpRxOverflow = false;
+  hasLastCmdSeq = false;
+  lastHandledCmdSeq = 0;
+}
+
+void closeTcpConnection() {
+  if (pendingConnectFd >= 0) {
+    close(pendingConnectFd);
+    pendingConnectFd = -1;
+  }
+  if (tcpClient.connected() || tcpClient.fd() >= 0) {
+    tcpClient.stop();
+  }
+  tcpConnState = TCP_DISCONNECTED;
+  resetTcpCommandState();
+}
+
+void handoffConnectedSocket(int fd) {
+  if (tcpClient.connected() || tcpClient.fd() >= 0) {
+    tcpClient.stop();
+  }
+  resetTcpCommandState();
+  tcpClient = WiFiClient(fd);
+  pendingConnectFd = -1;
+  tcpConnState = TCP_CONNECTED;
+  Serial.println("TCP:CONNECTED");
+}
+
+void serviceTcpConnection(bool allowInitiate) {
+  if (WiFi.status() != WL_CONNECTED) {
+    if (tcpConnState != TCP_DISCONNECTED || pendingConnectFd >= 0 || tcpClient.fd() >= 0) {
+      closeTcpConnection();
+    }
+    return;
+  }
+
+  if (tcpConnState == TCP_CONNECTED) {
+    if (!tcpClient.connected()) {
+      closeTcpConnection();
+    }
+    return;
+  }
+
+  if (tcpConnState == TCP_CONNECTING) {
+    if (pendingConnectFd < 0) {
+      tcpConnState = TCP_DISCONNECTED;
+      return;
+    }
+
+    if ((millis() - tcpConnectStartMs) >= TCP_CONNECT_TIMEOUT_MS) {
+      Serial.println("TCP:CONNECT_TIMEOUT");
+      lastTcpAttemptMs = millis();
+      closeTcpConnection();
+      return;
+    }
+
+    fd_set writeSet;
+    fd_set errSet;
+    FD_ZERO(&writeSet);
+    FD_ZERO(&errSet);
+    FD_SET(pendingConnectFd, &writeSet);
+    FD_SET(pendingConnectFd, &errSet);
+
+    struct timeval tvZero;
+    tvZero.tv_sec = 0;
+    tvZero.tv_usec = 0;
+
+    int sel = select(pendingConnectFd + 1, nullptr, &writeSet, &errSet, &tvZero);
+    if (sel < 0) {
+      if (errno == EINTR) {
+        return;
+      }
+      Serial.print("TCP:CONNECT_SELECT_ERR errno=");
+      Serial.println(errno);
+      lastTcpAttemptMs = millis();
+      closeTcpConnection();
+      return;
+    }
+    if (sel == 0) {
+      return;
+    }
+
+    int sockerr = 0;
+    socklen_t errLen = (socklen_t)sizeof(sockerr);
+    if (getsockopt(pendingConnectFd, SOL_SOCKET, SO_ERROR, &sockerr, &errLen) < 0 || sockerr != 0) {
+      Serial.print("TCP:CONNECT_FAILED err=");
+      Serial.println(sockerr != 0 ? sockerr : errno);
+      lastTcpAttemptMs = millis();
+      closeTcpConnection();
+      return;
+    }
+
+    int connectedFd = pendingConnectFd;
+    pendingConnectFd = -1;
+    handoffConnectedSocket(connectedFd);
+    return;
+  }
+
+  if (!allowInitiate) {
+    return;
+  }
+
+  uint32_t currentMs = millis();
+  if (lastTcpAttemptMs != 0 && (currentMs - lastTcpAttemptMs) < TCP_RECONNECT_COOLDOWN_MS) {
+    return;
+  }
+  lastTcpAttemptMs = currentMs;
+
+  struct sockaddr_in serverAddr;
+  memset(&serverAddr, 0, sizeof(serverAddr));
+  serverAddr.sin_family = AF_INET;
+  serverAddr.sin_port = htons(SERVER_PORT);
+  if (inet_pton(AF_INET, SERVER_IP, &serverAddr.sin_addr) != 1) {
+    Serial.println("TCP:INVALID_SERVER_IP");
+    return;
+  }
+
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    Serial.print("TCP:SOCKET_ERR errno=");
+    Serial.println(errno);
+    return;
+  }
+
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    Serial.print("TCP:FCNTL_ERR errno=");
+    Serial.println(errno);
+    close(fd);
+    return;
+  }
+
+  int res = lwip_connect(fd, (struct sockaddr *)&serverAddr, sizeof(serverAddr));
+  if (res == 0) {
+    handoffConnectedSocket(fd);
+    return;
+  }
+
+  if (errno == EINPROGRESS) {
+    pendingConnectFd = fd;
+    tcpConnectStartMs = currentMs;
+    tcpConnState = TCP_CONNECTING;
+    return;
+  }
+
+  Serial.print("TCP:CONNECT_ERR errno=");
+  Serial.println(errno);
+  close(fd);
+}
 
 void connectWifiBounded() {
   WiFi.mode(WIFI_STA);
@@ -104,35 +280,72 @@ const char* protectionStateLabel(ProtectionState state) {
   }
 }
 
-void writeTcpPayload(const char* payload, int len) {
-  if (WiFi.status() != WL_CONNECTED || len <= 0) {
+void writeTcpPayload(const char* payload, int len, uint32_t maxWaitMs, bool allowReconnect) {
+  if (WiFi.status() != WL_CONNECTED || payload == nullptr || len <= 0) {
     return;
   }
 
-  if (!tcpClient.connected()) {
-    uint32_t currentMs = millis();
-    if (lastTcpAttemptMs != 0 && (currentMs - lastTcpAttemptMs) < TCP_RECONNECT_COOLDOWN_MS) {
-      return;
-    }
-    lastTcpAttemptMs = currentMs;
-    tcpClient.stop();
-    if (!tcpClient.connect(SERVER_IP, SERVER_PORT, TCP_CONNECT_TIMEOUT_MS)) {
-      Serial.print("TCP:CONNECT_FAILED wifi_status=");
-      Serial.println((int)WiFi.status());
-      return;
-    }
-    tcpClient.setTimeout(TCP_WRITE_TIMEOUT_S);
-    Serial.println("TCP:CONNECTED");
+  serviceTcpConnection(allowReconnect);
+  if (tcpConnState != TCP_CONNECTED || !tcpClient.connected()) {
+    return;
   }
 
-  size_t written = tcpClient.write((const uint8_t*)payload, (size_t)len);
-  if (written != (size_t)len) {
-    Serial.print("TCP:WRITE_FAILED bytes=");
-    Serial.println((unsigned long)written);
-    tcpClient.stop();
-  } else {
-    Serial.print("TCP:SENT bytes=");
-    Serial.println((unsigned long)written);
+  int sockFd = tcpClient.fd();
+  if (sockFd < 0) {
+    closeTcpConnection();
+    return;
+  }
+
+  size_t totalSent = 0;
+  const size_t totalLen = (size_t)len;
+  const uint32_t startMs = millis();
+
+  while (totalSent < totalLen) {
+    uint32_t elapsedMs = millis() - startMs;
+    if (elapsedMs >= maxWaitMs) {
+      break;
+    }
+    uint32_t remainingMs = maxWaitMs - elapsedMs;
+
+    fd_set writeSet;
+    FD_ZERO(&writeSet);
+    FD_SET(sockFd, &writeSet);
+
+    struct timeval tv;
+    tv.tv_sec = (long)(remainingMs / 1000UL);
+    tv.tv_usec = (long)((remainingMs % 1000UL) * 1000UL);
+
+    int sel = select(sockFd + 1, nullptr, &writeSet, nullptr, &tv);
+    if (sel < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      Serial.print("TCP:SELECT_ERR errno=");
+      Serial.println(errno);
+      break;
+    }
+    if (sel == 0) {
+      break;
+    }
+
+    ssize_t res = send(sockFd, payload + totalSent, totalLen - totalSent, MSG_DONTWAIT);
+    if (res > 0) {
+      totalSent += (size_t)res;
+    } else if (res < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+      continue;
+    } else {
+      Serial.print("TCP:SEND_ERR errno=");
+      Serial.println(res < 0 ? errno : 0);
+      break;
+    }
+  }
+
+  if (totalSent != totalLen) {
+    Serial.print("TCP:WRITE_INCOMPLETE sent=");
+    Serial.print((unsigned long)totalSent);
+    Serial.print("/");
+    Serial.println((unsigned long)totalLen);
+    closeTcpConnection();
   }
 }
 
@@ -151,7 +364,7 @@ void sendTelemetryTcp(uint32_t now_ms, int pred, const char* label, float a_std,
   if (len <= 0 || len >= (int)sizeof(payload)) {
     return;
   }
-  writeTcpPayload(payload, len);
+  writeTcpPayload(payload, len, TCP_TELEMETRY_WRITE_DEADLINE_MS, true);
 }
 
 void sendMotorStatusTcp() {
@@ -165,7 +378,24 @@ void sendMotorStatusTcp() {
   if (len <= 0 || len >= (int)sizeof(payload)) {
     return;
   }
-  writeTcpPayload(payload, len);
+  writeTcpPayload(payload, len, TCP_TELEMETRY_WRITE_DEADLINE_MS, true);
+}
+
+void sendCommandAckTcp(uint32_t seq, bool accepted, const char* reason) {
+  char payload[128];
+  int len = snprintf(payload, sizeof(payload), "ACK,%lu,%s,%s,%s,%s,%d,%d,%d\n",
+                     (unsigned long)seq,
+                     accepted ? "ACCEPTED" : "REJECTED",
+                     reason,
+                     motorStatusLabel(),
+                     protectionStateLabel(protectionState),
+                     currentMotorPwm,
+                     requestedMotorPwm,
+                     protectionLatched ? 1 : 0);
+  if (len <= 0 || len >= (int)sizeof(payload)) {
+    return;
+  }
+  writeTcpPayload(payload, len, TCP_ACK_WRITE_DEADLINE_MS, false);
 }
 
 int16_t readWord() {
@@ -199,9 +429,10 @@ void syncMotorOutput() {
   }
 
   if (protectionState == PROT_WARNING) {
-    applyMotorPwm(MOTOR_PWM_WARNING);
+    int cappedPwm = requestedMotorPwm < MOTOR_PWM_WARNING ? requestedMotorPwm : MOTOR_PWM_WARNING;
+    applyMotorPwm(cappedPwm);
   } else {
-    applyMotorPwm(MOTOR_PWM_NORMAL);
+    applyMotorPwm(requestedMotorPwm);
   }
 }
 
@@ -327,6 +558,189 @@ void handleManualReset() {
   Serial.println("PROT:MANUAL_RESET");
   if (!simMode) {
     sendMotorStatusTcp();
+  }
+}
+
+bool parseStrictUint32(const char* str, size_t len, uint32_t &outVal) {
+  if (str == nullptr || len == 0) {
+    return false;
+  }
+  uint64_t acc = 0;
+  for (size_t i = 0; i < len; i++) {
+    char c = str[i];
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    acc = (acc * 10ULL) + (uint64_t)(c - '0');
+    if (acc > 0xFFFFFFFFULL) {
+      return false;
+    }
+  }
+  outVal = (uint32_t)acc;
+  return true;
+}
+
+bool parseStrictPwm(const char* str, size_t len, int &outPwm) {
+  uint32_t val = 0;
+  if (!parseStrictUint32(str, len, val) || val > 255U) {
+    return false;
+  }
+  outPwm = (int)val;
+  return true;
+}
+
+bool isLocalSensorFresh() {
+  return hasEverReadValidSample &&
+         sensorHealthy &&
+         ((millis() - lastValidSampleMs) < SENSOR_FAULT_TIMEOUT_MS);
+}
+
+void processTcpCommandLine(const char* line) {
+  if (line == nullptr || strncmp(line, "CMD,", 4) != 0) {
+    Serial.println("CMD:IGNORED_NON_CMD");
+    return;
+  }
+
+  const char* seqStart = line + 4;
+  const char* seqComma = strchr(seqStart, ',');
+  if (seqComma == nullptr) {
+    Serial.println("CMD:MALFORMED_NO_SEQ_COMMA");
+    return;
+  }
+
+  uint32_t seq = 0;
+  if (!parseStrictUint32(seqStart, (size_t)(seqComma - seqStart), seq) || seq == 0) {
+    Serial.println("CMD:MALFORMED_SEQ");
+    return;
+  }
+
+  if (hasLastCmdSeq && seq <= lastHandledCmdSeq) {
+    const char* dupReason = (seq == lastHandledCmdSeq) ? "duplicate_seq" : "out_of_order_seq";
+    Serial.print("CMD:SEQ_REJECTED ");
+    Serial.println(dupReason);
+    sendCommandAckTcp(seq, false, dupReason);
+    return;
+  }
+  hasLastCmdSeq = true;
+  lastHandledCmdSeq = seq;
+
+  const char* cmdStart = seqComma + 1;
+  const char* cmdComma = strchr(cmdStart, ',');
+
+  if (cmdComma == nullptr) {
+    if (strcmp(cmdStart, "STOP") == 0) {
+      motorEnabled = false;
+      applyMotorPwm(MOTOR_PWM_STOP);
+      Serial.println("CMD:TCP_STOP");
+      sendCommandAckTcp(seq, true, "ok");
+      return;
+    }
+
+    if (strcmp(cmdStart, "START") == 0) {
+      if (simMode) {
+        Serial.println("CMD:TCP_START_REJECTED simulation_active");
+        sendCommandAckTcp(seq, false, "simulation_active");
+        return;
+      }
+      if (protectionLatched || protectionState == PROT_ABNORMAL || protectionState == PROT_SENSOR_FAULT) {
+        motorEnabled = false;
+        applyMotorPwm(MOTOR_PWM_STOP);
+        Serial.println("CMD:TCP_START_REJECTED protection_latched");
+        sendCommandAckTcp(seq, false, "protection_latched");
+        return;
+      }
+      if (!isLocalSensorFresh()) {
+        Serial.println("CMD:TCP_START_REJECTED sensor_unhealthy");
+        sendCommandAckTcp(seq, false, "sensor_unhealthy");
+        return;
+      }
+      if (requestedMotorPwm <= 0) {
+        Serial.println("CMD:TCP_START_REJECTED requested_pwm_zero");
+        sendCommandAckTcp(seq, false, "requested_pwm_zero");
+        return;
+      }
+      motorEnabled = true;
+      syncMotorOutput();
+      Serial.println("CMD:TCP_START_OK");
+      sendCommandAckTcp(seq, true, "ok");
+      return;
+    }
+
+    Serial.println("CMD:TCP_INVALID_COMMAND");
+    sendCommandAckTcp(seq, false, "invalid_command");
+    return;
+  }
+
+  size_t cmdLen = (size_t)(cmdComma - cmdStart);
+  const char* argStart = cmdComma + 1;
+  if (cmdLen == 7 && strncmp(cmdStart, "SET_PWM", 7) == 0 && strchr(argStart, ',') == nullptr) {
+    int newPwm = 0;
+    if (!parseStrictPwm(argStart, strlen(argStart), newPwm)) {
+      Serial.println("CMD:TCP_SET_PWM_REJECTED invalid_pwm");
+      sendCommandAckTcp(seq, false, "invalid_pwm");
+      return;
+    }
+    if (simMode) {
+      Serial.println("CMD:TCP_SET_PWM_REJECTED simulation_active");
+      sendCommandAckTcp(seq, false, "simulation_active");
+      return;
+    }
+    if (protectionLatched || protectionState == PROT_ABNORMAL || protectionState == PROT_SENSOR_FAULT) {
+      Serial.println("CMD:TCP_SET_PWM_REJECTED protection_latched");
+      sendCommandAckTcp(seq, false, "protection_latched");
+      return;
+    }
+    requestedMotorPwm = newPwm;
+    if (motorEnabled) {
+      syncMotorOutput();
+    }
+    Serial.print("CMD:TCP_SET_PWM_OK ");
+    Serial.println(requestedMotorPwm);
+    sendCommandAckTcp(seq, true, "ok");
+    return;
+  }
+
+  Serial.println("CMD:TCP_INVALID_COMMAND");
+  sendCommandAckTcp(seq, false, "invalid_command");
+}
+
+void pollTcpCommands() {
+  if (!tcpClient.connected()) {
+    if (tcpRxLen > 0 || tcpRxOverflow || hasLastCmdSeq) {
+      resetTcpCommandState();
+    }
+    return;
+  }
+
+  size_t bytesRead = 0;
+  while (tcpClient.connected() && tcpClient.available() > 0 && bytesRead < TCP_MAX_RX_BYTES_PER_LOOP) {
+    int ch = tcpClient.read();
+    if (ch < 0) {
+      break;
+    }
+    bytesRead++;
+
+    if (ch == '\r') {
+      continue;
+    }
+    if (ch == '\n') {
+      if (tcpRxOverflow) {
+        Serial.println("CMD:RX_OVERSIZED");
+        tcpRxLen = 0;
+        tcpRxOverflow = false;
+      } else if (tcpRxLen > 0) {
+        tcpRxBuf[tcpRxLen] = '\0';
+        processTcpCommandLine(tcpRxBuf);
+        tcpRxLen = 0;
+      }
+      continue;
+    }
+
+    if (tcpRxLen < (TCP_CMD_BUF_SIZE - 1)) {
+      tcpRxBuf[tcpRxLen++] = (char)ch;
+    } else {
+      tcpRxOverflow = true;
+    }
   }
 }
 
@@ -519,6 +933,8 @@ void loop() {
     char cmd = (char)Serial.read();
     handleSerialCommand(cmd);
   }
+  serviceTcpConnection(false);
+  pollTcpCommands();
 
   uint32_t now_ms = 0;
   float a_mag = 0.0f, g_mag = 0.0f;

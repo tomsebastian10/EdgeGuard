@@ -7,6 +7,8 @@ import com.edgeguard.analytics.TelemetryMonitor;
 import com.edgeguard.config.AppConfig;
 import com.edgeguard.config.RmiConfig;
 import com.edgeguard.model.ClassificationEvent;
+import com.edgeguard.model.CommandAck;
+import com.edgeguard.model.MotorCommand;
 import com.edgeguard.model.MotorProtectionStatus;
 import com.edgeguard.model.TelemetryPacket;
 import com.edgeguard.model.VibrationClass;
@@ -33,6 +35,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -43,6 +46,7 @@ import java.util.logging.Logger;
  */
 public final class CollisionAlertServer implements CollisionAlertService, AutoCloseable {
 
+    private static final long DEFAULT_COMMAND_TIMEOUT_MS = 1_500L;
     private static final Logger LOGGER = Logger.getLogger(CollisionAlertServer.class.getName());
 
     private final int rmiPort;
@@ -54,8 +58,10 @@ public final class CollisionAlertServer implements CollisionAlertService, AutoCl
     private final Clock clock;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicLong commandSeq = new AtomicLong(1L);
     private volatile Registry registry;
     private volatile EdgeGuardHttpServer httpServer;
+    private volatile MotorCommandTarget commandTarget;
     private volatile ClassificationEvent latestEvent;
     private volatile MotorProtectionStatus latestMotorStatus;
     private volatile Instant latestMotorStatusUpdatedAt;
@@ -172,6 +178,31 @@ public final class CollisionAlertServer implements CollisionAlertService, AutoCl
         recordMotorStatus(status);
     }
 
+    @Override
+    public void registerCommandTarget(MotorCommandTarget target) throws RemoteException {
+        this.commandTarget = Objects.requireNonNull(target, "target must not be null");
+    }
+
+    @Override
+    public CommandAck sendMotorCommand(MotorCommand.CommandType type, Integer pwm) throws RemoteException {
+        if (type == null) {
+            throw new IllegalArgumentException("type must not be null");
+        }
+        if (!running.get()) {
+            throw new RemoteException("CollisionAlertServer is not running");
+        }
+        MotorCommandTarget target = this.commandTarget;
+        if (target == null) {
+            throw new RemoteException("No ESP32 command target registered");
+        }
+        MotorCommand command = new MotorCommand(commandSeq.getAndIncrement(), type, pwm);
+        CommandAck ack = target.executeCommand(command, DEFAULT_COMMAND_TIMEOUT_MS);
+        if (ack != null && ack.motorStatus() != null) {
+            recordMotorStatus(ack.motorStatus());
+        }
+        return ack;
+    }
+
     private void recordMotorStatus(MotorProtectionStatus status) {
         this.latestMotorStatus = status;
         this.latestMotorStatusUpdatedAt = Instant.now(clock);
@@ -224,6 +255,7 @@ public final class CollisionAlertServer implements CollisionAlertService, AutoCl
         if (!running.compareAndSet(true, false)) {
             return;
         }
+        this.commandTarget = null;
 
         EdgeGuardHttpServer http = this.httpServer;
         this.httpServer = null;

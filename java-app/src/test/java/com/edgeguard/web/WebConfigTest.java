@@ -55,5 +55,21 @@ class WebConfigTest {
         assertThrows(IllegalArgumentException.class,
                 () -> WebConfig.from(new String[]{"--unknown=1"}, Map.of()));
     }
+
+    @Test
+    void loadsControlTokenFromEnvAndRedactsToString() {
+        String sampleValue = "ephemeral-unit-test-value";
+        WebConfig withToken = WebConfig.from(
+                new String[0],
+                Map.of(WebConfig.ENV_CONTROL_TOKEN, "  " + sampleValue + "  "));
+        assertEquals(sampleValue, withToken.controlToken());
+        assertFalse(withToken.toString().contains(sampleValue));
+        assertTrue(withToken.toString().contains("[REDACTED]"));
+
+        WebConfig blankToken = WebConfig.from(
+                new String[0],
+                Map.of(WebConfig.ENV_CONTROL_TOKEN, "   "));
+        assertNull(blankToken.controlToken());
+    }
 }
 
