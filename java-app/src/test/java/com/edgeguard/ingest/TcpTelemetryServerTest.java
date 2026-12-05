@@ -85,8 +85,7 @@ class TcpTelemetryServerTest {
                     "3000,1,normal,0.05,1.10"
             );
 
-            awaitCondition(() -> totalCount(repository.getClassificationCounts()) == 2L ||
-                    totalCount(monitor.getClassificationCounts()) == 1L, Duration.ofSeconds(3));
+            awaitCondition(() -> totalCount(repository.getClassificationCounts()) == 1L, Duration.ofSeconds(3));
 
             assertEquals(1L, monitor.getClassificationCounts().get(VibrationClass.NORMAL));
             assertEquals(0L, monitor.getClassificationCounts().get(VibrationClass.ABNORMAL));

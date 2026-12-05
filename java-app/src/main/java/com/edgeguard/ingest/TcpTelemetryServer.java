@@ -1,5 +1,6 @@
 package com.edgeguard.ingest;
 
+import com.edgeguard.model.MotorProtectionStatus;
 import com.edgeguard.model.TelemetryPacket;
 
 import java.io.BufferedReader;
@@ -18,6 +19,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -42,6 +44,7 @@ public final class TcpTelemetryServer implements AutoCloseable {
     private final int configuredPort;
     private final TelemetryParser parser;
     private final TelemetryListener listener;
+    private final Consumer<MotorProtectionStatus> statusListener;
     private final int maxClients;
     private final int socketReadTimeoutMs;
 
@@ -73,6 +76,27 @@ public final class TcpTelemetryServer implements AutoCloseable {
             TelemetryListener listener,
             int maxClients,
             int socketReadTimeoutMs) {
+        this(bindAddress, port, parser, listener, status -> {}, maxClients, socketReadTimeoutMs);
+    }
+
+    public TcpTelemetryServer(
+            String bindAddress,
+            int port,
+            TelemetryParser parser,
+            TelemetryListener listener,
+            Consumer<MotorProtectionStatus> statusListener) {
+        this(bindAddress, port, parser, listener, statusListener,
+                DEFAULT_MAX_CLIENTS, DEFAULT_SOCKET_READ_TIMEOUT_MS);
+    }
+
+    public TcpTelemetryServer(
+            String bindAddress,
+            int port,
+            TelemetryParser parser,
+            TelemetryListener listener,
+            Consumer<MotorProtectionStatus> statusListener,
+            int maxClients,
+            int socketReadTimeoutMs) {
         Objects.requireNonNull(bindAddress, "bindAddress must not be null");
         if (bindAddress.isBlank()) {
             throw new IllegalArgumentException("bindAddress must not be blank");
@@ -90,6 +114,7 @@ public final class TcpTelemetryServer implements AutoCloseable {
         this.configuredPort = port;
         this.parser = Objects.requireNonNull(parser, "parser must not be null");
         this.listener = Objects.requireNonNull(listener, "listener must not be null");
+        this.statusListener = Objects.requireNonNull(statusListener, "statusListener must not be null");
         this.maxClients = maxClients;
         this.socketReadTimeoutMs = socketReadTimeoutMs;
     }
@@ -290,6 +315,23 @@ public final class TcpTelemetryServer implements AutoCloseable {
     }
 
     private void processLine(String line, String remoteAddress) {
+        if (parser instanceof CsvTelemetryParser csvParser && csvParser.isStatusFrame(line)) {
+            final MotorProtectionStatus status;
+            try {
+                status = csvParser.parseStatusFrame(line);
+            } catch (TelemetryParseException e) {
+                LOGGER.log(Level.WARNING, "Malformed STATUS frame from {0}: {1}",
+                        new Object[]{remoteAddress, e.getMessage()});
+                return;
+            }
+            try {
+                statusListener.accept(status);
+            } catch (RuntimeException e) {
+                LOGGER.log(Level.SEVERE, "Status listener failed for frame from " + remoteAddress, e);
+            }
+            return;
+        }
+
         final TelemetryPacket packet;
         try {
             packet = parser.parse(line);

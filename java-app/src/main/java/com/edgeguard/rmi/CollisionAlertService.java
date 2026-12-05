@@ -1,6 +1,7 @@
 package com.edgeguard.rmi;
 
 import com.edgeguard.model.ClassificationEvent;
+import com.edgeguard.model.MotorProtectionStatus;
 import com.edgeguard.model.TelemetryPacket;
 import com.edgeguard.model.VibrationClass;
 import com.edgeguard.model.VibrationReading;
@@ -23,6 +24,12 @@ public interface CollisionAlertService extends Remote {
      * and returns the scored {@link ClassificationEvent}.
      */
     ClassificationEvent submitTelemetry(TelemetryPacket packet) throws RemoteException;
+
+    /**
+     * Updates the latest live motor-protection status without creating a sensor reading
+     * or classification event.
+     */
+    void updateMotorStatus(MotorProtectionStatus status) throws RemoteException;
 
     /**
      * Returns an immutable live snapshot from the in-memory monitor.

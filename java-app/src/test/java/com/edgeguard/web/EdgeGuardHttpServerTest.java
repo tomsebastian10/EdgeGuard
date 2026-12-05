@@ -4,6 +4,9 @@ import com.edgeguard.TelemetryProcessingService;
 import com.edgeguard.analytics.DefaultSeverityCalculator;
 import com.edgeguard.analytics.TelemetryMonitor;
 import com.edgeguard.model.ClassificationEvent;
+import com.edgeguard.model.MotorProtectionStatus;
+import com.edgeguard.model.MotorProtectionStatus.MotorStatus;
+import com.edgeguard.model.MotorProtectionStatus.ProtectionState;
 import com.edgeguard.model.TelemetryPacket;
 import com.edgeguard.model.VibrationClass;
 import com.edgeguard.model.VibrationReading;
@@ -79,6 +82,8 @@ class EdgeGuardHttpServerTest {
         HttpResponse<String> live = get("/api/live?recentLimit=1&topLimit=1", ALLOWED_ORIGIN);
         assertEquals(200, live.statusCode());
         assertTrue(live.body().contains("\"latestEvent\":{\"timeMs\":2000"));
+        assertTrue(live.body().contains("\"latestMotorStatus\":null"));
+        assertTrue(live.body().contains("\"latestMotorStatusUpdatedAt\":null"));
         assertTrue(live.body().contains("\"classificationCounts\":{\"BASELINE\":1,\"NORMAL\":0,\"ABNORMAL\":1}"));
 
         HttpResponse<String> readings = get("/api/readings?limit=2", ALLOWED_ORIGIN);
@@ -94,6 +99,32 @@ class EdgeGuardHttpServerTest {
         HttpResponse<String> counts = get("/api/counts", ALLOWED_ORIGIN);
         assertEquals(200, counts.statusCode());
         assertEquals("{\"BASELINE\":1,\"NORMAL\":0,\"ABNORMAL\":1}", counts.body());
+    }
+
+    @Test
+    void preservesCachedMotorStatusWhenFiveColumnPacketArrives() throws Exception {
+        MotorProtectionStatus motorStatus = new MotorProtectionStatus(
+                MotorStatus.OFF, ProtectionState.ABNORMAL, 0, true);
+        server.submitTelemetry(new TelemetryPacket(
+                new VibrationReading(3000L, 0.25, 11.0, BASE_TIME.plusMillis(3000)),
+                new ClassificationEvent(3000L, VibrationClass.ABNORMAL, BASE_TIME.plusMillis(3000)),
+                motorStatus));
+        server.submitTelemetry(packet(4000L, VibrationClass.NORMAL, 0.04, 0.5));
+
+        HttpResponse<String> liveAfter = get("/api/live?recentLimit=2&topLimit=2", ALLOWED_ORIGIN);
+        assertEquals(200, liveAfter.statusCode());
+        assertTrue(liveAfter.body().contains("\"latestEvent\":{\"timeMs\":4000"));
+        assertTrue(liveAfter.body().contains(
+                "\"latestMotorStatus\":{\"motorStatus\":\"OFF\",\"protectionState\":\"ABNORMAL\",\"pwm\":0,\"latched\":true}"));
+        assertFalse(liveAfter.body().contains("\"latestMotorStatusUpdatedAt\":null"));
+
+        // STATUS update path also updates latestMotorStatus and latestMotorStatusUpdatedAt.
+        server.updateMotorStatus(new MotorProtectionStatus(
+                MotorStatus.OFF, ProtectionState.SENSOR_FAULT, 0, true));
+        HttpResponse<String> liveAfterStatus = get("/api/live?recentLimit=2&topLimit=2", ALLOWED_ORIGIN);
+        assertEquals(200, liveAfterStatus.statusCode());
+        assertTrue(liveAfterStatus.body().contains("\"protectionState\":\"SENSOR_FAULT\""));
+        assertFalse(liveAfterStatus.body().contains("\"latestMotorStatusUpdatedAt\":null"));
     }
 
     @Test

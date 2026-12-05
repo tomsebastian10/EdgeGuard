@@ -1,5 +1,8 @@
 package com.edgeguard.ingest;
 
+import com.edgeguard.model.MotorProtectionStatus;
+import com.edgeguard.model.MotorProtectionStatus.MotorStatus;
+import com.edgeguard.model.MotorProtectionStatus.ProtectionState;
 import com.edgeguard.model.TelemetryPacket;
 import com.edgeguard.model.VibrationClass;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,6 +40,35 @@ class CsvTelemetryParserTest {
         assertEquals(FIXED_INSTANT, packet.event().receivedAt());
         assertFalse(packet.event().hasSeverityScore());
         assertNull(packet.event().severityScore());
+        assertNull(packet.motorStatus());
+    }
+
+    @Test
+    void parsesValidExtendedNineColumnFramesAndPwmBoundaries() throws TelemetryParseException {
+        TelemetryPacket running = parser.parse("1000,1,normal,0.05,1.2,RUNNING,NORMAL,150,0");
+        MotorProtectionStatus s1 = running.motorStatus();
+        assertNotNull(s1);
+        assertEquals(MotorStatus.RUNNING, s1.motorStatus());
+        assertEquals(ProtectionState.NORMAL, s1.protectionState());
+        assertEquals(150, s1.pwm());
+        assertFalse(s1.latched());
+
+        TelemetryPacket warning = parser.parse("2000,2,abnormal,0.14,10.5,running,warning,95,false");
+        assertEquals(MotorStatus.RUNNING, warning.motorStatus().motorStatus());
+        assertEquals(ProtectionState.WARNING, warning.motorStatus().protectionState());
+        assertEquals(95, warning.motorStatus().pwm());
+        assertFalse(warning.motorStatus().latched());
+
+        TelemetryPacket abnormal = parser.parse("3000,2,abnormal,0.20,12.0,OFF,ABNORMAL,0,1");
+        assertEquals(MotorStatus.OFF, abnormal.motorStatus().motorStatus());
+        assertEquals(ProtectionState.ABNORMAL, abnormal.motorStatus().protectionState());
+        assertEquals(0, abnormal.motorStatus().pwm());
+        assertTrue(abnormal.motorStatus().latched());
+
+        TelemetryPacket faultMaxPwm = parser.parse("4000,0,baseline,0.01,0.1,OFF,SENSOR_FAULT,255,true");
+        assertEquals(ProtectionState.SENSOR_FAULT, faultMaxPwm.motorStatus().protectionState());
+        assertEquals(255, faultMaxPwm.motorStatus().pwm());
+        assertTrue(faultMaxPwm.motorStatus().latched());
     }
 
     @Test
@@ -81,10 +113,59 @@ class CsvTelemetryParserTest {
             "1000,1,normal,Infinity,0.2",
             "1000,1,normal,0.1,-Infinity",
             "1000,1,normal,abc,0.2",
-            "1000,1,normal,0.1,xyz"
+            "1000,1,normal,0.1,xyz",
+            "1000,1,normal,0.1,0.2,RUNNING",
+            "1000,1,normal,0.1,0.2,RUNNING,NORMAL,150",
+            "1000,1,normal,0.1,0.2,RUNNING,NORMAL,150,0,extra",
+            "1000,1,normal,0.1,0.2,INVALID,NORMAL,150,0",
+            "1000,1,normal,0.1,0.2,RUNNING,UNKNOWN,150,0",
+            "1000,1,normal,0.1,0.2,RUNNING,NORMAL,-1,0",
+            "1000,1,normal,0.1,0.2,RUNNING,NORMAL,256,0",
+            "1000,1,normal,0.1,0.2,RUNNING,NORMAL,abc,0",
+            "1000,1,normal,0.1,0.2,RUNNING,NORMAL,150,2",
+            "1000,1,normal,0.1,0.2,RUNNING,NORMAL,150,yes"
     })
     void rejectsInvalidCsvFrames(String invalidLine) {
         assertThrows(TelemetryParseException.class, () -> parser.parse(invalidLine));
+    }
+
+    @Test
+    void parsesValidStatusFrames() throws TelemetryParseException {
+        assertTrue(parser.isStatusFrame("STATUS,15420,OFF,SENSOR_FAULT,0,1"));
+        assertFalse(parser.isStatusFrame("1000,1,normal,0.05,1.2"));
+
+        MotorProtectionStatus fault = parser.parseStatusFrame("STATUS,15420,OFF,SENSOR_FAULT,0,1");
+        assertEquals(MotorStatus.OFF, fault.motorStatus());
+        assertEquals(ProtectionState.SENSOR_FAULT, fault.protectionState());
+        assertEquals(0, fault.pwm());
+        assertTrue(fault.latched());
+
+        MotorProtectionStatus warning = parser.parseStatusFrame("STATUS, 500, running , warning , 95 , false\r");
+        assertEquals(MotorStatus.RUNNING, warning.motorStatus());
+        assertEquals(ProtectionState.WARNING, warning.protectionState());
+        assertEquals(95, warning.pwm());
+        assertFalse(warning.latched());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "",
+            "   ",
+            "BAD,100,OFF,NORMAL,0,0",
+            "STATUS,100,OFF,NORMAL,0",
+            "STATUS,100,OFF,NORMAL,0,0,extra",
+            "STATUS,,OFF,NORMAL,0,0",
+            "STATUS,-1,OFF,NORMAL,0,0",
+            "STATUS,abc,OFF,NORMAL,0,0",
+            "STATUS,100,BROKEN,NORMAL,0,0",
+            "STATUS,100,OFF,UNKNOWN,0,0",
+            "STATUS,100,OFF,NORMAL,-1,0",
+            "STATUS,100,OFF,NORMAL,256,0",
+            "STATUS,100,OFF,NORMAL,abc,0",
+            "STATUS,100,OFF,NORMAL,0,maybe"
+    })
+    void rejectsInvalidStatusFrames(String invalidStatus) {
+        assertThrows(TelemetryParseException.class, () -> parser.parseStatusFrame(invalidStatus));
     }
 }
 

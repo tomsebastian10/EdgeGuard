@@ -3,6 +3,8 @@
   const REQUEST_TIMEOUT_MS = 3000;
   const DEFAULT_STALE_THRESHOLD_MS = 5000;
   const STORAGE_KEY = "edgeguard_api_base";
+  const VALID_MOTOR_STATUSES = new Set(["RUNNING", "OFF"]);
+  const VALID_PROTECTION_STATES = new Set(["NORMAL", "WARNING", "ABNORMAL", "SENSOR_FAULT"]);
 
   const elements = {
     backendPill: document.getElementById("backend-status-pill"),
@@ -19,6 +21,16 @@
     latestSeverity: document.getElementById("latest-severity"),
     latestAccStd: document.getElementById("latest-acc-std"),
     latestGyroStd: document.getElementById("latest-gyro-std"),
+    motorSection: document.getElementById("motor-protection-section"),
+    motorNote: document.getElementById("motor-telemetry-note"),
+    motorStatusTile: document.getElementById("motor-status-tile"),
+    motorStatusValue: document.getElementById("motor-status-value"),
+    protectionStateTile: document.getElementById("protection-state-tile"),
+    protectionStateValue: document.getElementById("protection-state-value"),
+    motorPwmTile: document.getElementById("motor-pwm-tile"),
+    motorPwmValue: document.getElementById("motor-pwm-value"),
+    motorLatchTile: document.getElementById("motor-latch-tile"),
+    motorLatchValue: document.getElementById("motor-latch-value"),
     countBaseline: document.getElementById("count-baseline"),
     countNormal: document.getElementById("count-normal"),
     countAbnormal: document.getElementById("count-abnormal"),
@@ -29,6 +41,7 @@
 
   let inFlight = false;
   let hasSuccessfulData = false;
+  let hasMotorStatus = false;
   let lastReadingTimestampMs = null;
 
   function normalizeBaseUrl(raw) {
@@ -237,6 +250,87 @@
     }
   }
 
+  function parseTimestampMs(raw) {
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+      return raw;
+    }
+    if (typeof raw === "string" && raw.trim()) {
+      const parsed = Date.parse(raw);
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+    return null;
+  }
+
+  function renderMotorProtection(motor, updatedAtRaw, backendConnected) {
+    if (!motor || typeof motor !== "object") {
+      hasMotorStatus = false;
+      elements.motorSection.dataset.stale = "false";
+      elements.motorNote.textContent = "Waiting for motor telemetry";
+      elements.motorStatusValue.textContent = "—";
+      elements.motorStatusTile.dataset.state = "waiting";
+      elements.protectionStateValue.textContent = "—";
+      elements.protectionStateTile.dataset.state = "waiting";
+      elements.motorPwmValue.textContent = "—";
+      elements.motorPwmTile.dataset.state = "waiting";
+      elements.motorLatchValue.textContent = "—";
+      elements.motorLatchTile.dataset.state = "waiting";
+      return;
+    }
+
+    hasMotorStatus = true;
+    const rawMotor = typeof motor.motorStatus === "string" ? motor.motorStatus.trim().toUpperCase() : "";
+    const motorLabel = VALID_MOTOR_STATUSES.has(rawMotor) ? rawMotor : "UNKNOWN";
+    elements.motorStatusValue.textContent = motorLabel;
+    elements.motorStatusTile.dataset.state = motorLabel === "RUNNING" ? "normal" : "neutral";
+
+    const rawProt = typeof motor.protectionState === "string" ? motor.protectionState.trim().toUpperCase() : "";
+    const protLabel = VALID_PROTECTION_STATES.has(rawProt) ? rawProt : "UNKNOWN";
+    elements.protectionStateValue.textContent = protLabel;
+    if (protLabel === "NORMAL") {
+      elements.protectionStateTile.dataset.state = "normal";
+    } else if (protLabel === "WARNING") {
+      elements.protectionStateTile.dataset.state = "warning";
+    } else if (protLabel === "ABNORMAL" || protLabel === "SENSOR_FAULT") {
+      elements.protectionStateTile.dataset.state = "danger";
+    } else {
+      elements.protectionStateTile.dataset.state = "neutral";
+    }
+
+    const validPwm = typeof motor.pwm === "number" && Number.isInteger(motor.pwm) && motor.pwm >= 0 && motor.pwm <= 255;
+    elements.motorPwmValue.textContent = validPwm ? `${motor.pwm} / 255` : "—";
+    elements.motorPwmTile.dataset.state = "neutral";
+
+    if (typeof motor.latched === "boolean") {
+      elements.motorLatchValue.textContent = motor.latched ? "ACTIVE" : "CLEAR";
+      elements.motorLatchTile.dataset.state = motor.latched ? "danger" : "neutral";
+    } else {
+      elements.motorLatchValue.textContent = "—";
+      elements.motorLatchTile.dataset.state = "neutral";
+    }
+
+    if (!backendConnected) {
+      elements.motorSection.dataset.stale = "true";
+      elements.motorNote.textContent = "Stale — backend disconnected (last known state)";
+      return;
+    }
+
+    const updatedAtMs = parseTimestampMs(updatedAtRaw);
+    if (updatedAtMs === null) {
+      elements.motorSection.dataset.stale = "true";
+      elements.motorNote.textContent = "Stale — motor status timestamp unavailable";
+      return;
+    }
+
+    const ageMs = Date.now() - updatedAtMs;
+    if (ageMs > staleThresholdMs) {
+      elements.motorSection.dataset.stale = "true";
+      elements.motorNote.textContent = `Stale — motor status delayed (${Math.round(ageMs / 1000)}s)`;
+    } else {
+      elements.motorSection.dataset.stale = "false";
+      elements.motorNote.textContent = "Live from ESP32 controller";
+    }
+  }
+
   function renderDashboard(live, readings, topEvents, counts) {
     const latestEvent = live?.latestEvent ?? (Array.isArray(topEvents) && topEvents.length > 0 ? null : null);
     const liveReadings = Array.isArray(live?.recentReadings) ? live.recentReadings : [];
@@ -271,6 +365,11 @@
     renderReadingsTable(readings);
     renderEventsTable(topEvents);
     updateEsp32Freshness(newestReading?.receivedAt ?? latestEvent?.receivedAt ?? null);
+    renderMotorProtection(
+      live?.latestMotorStatus ?? null,
+      live?.latestMotorStatusUpdatedAt ?? null,
+      true
+    );
 
     hasSuccessfulData = true;
     elements.lastRefresh.textContent = `Last successful refresh: ${new Date().toLocaleTimeString()}`;
@@ -325,6 +424,10 @@
       setBackendStatus("offline", "DISCONNECTED");
       if (lastReadingTimestampMs !== null) {
         setEsp32Status("stale", "STALE (BACKEND OFFLINE)");
+      }
+      if (hasMotorStatus) {
+        elements.motorSection.dataset.stale = "true";
+        elements.motorNote.textContent = "Stale — backend disconnected (last known state)";
       }
       showNotice(
         `Unable to reach backend at ${apiBase} (${err.message}). Retaining last known values and retrying…`,

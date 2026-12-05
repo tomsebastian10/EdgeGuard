@@ -1,6 +1,7 @@
 package com.edgeguard.web;
 
 import com.edgeguard.model.ClassificationEvent;
+import com.edgeguard.model.MotorProtectionStatus;
 import com.edgeguard.model.VibrationClass;
 import com.edgeguard.model.VibrationReading;
 import com.edgeguard.rmi.DashboardSnapshot;
@@ -67,12 +68,30 @@ public final class JsonSerializer {
         return sb.toString();
     }
 
+    public static String toJson(MotorProtectionStatus status) {
+        Objects.requireNonNull(status, "status must not be null");
+        return new StringBuilder(128)
+                .append('{')
+                .append("\"motorStatus\":").append(quote(status.motorStatus().name()))
+                .append(",\"protectionState\":").append(quote(status.protectionState().name()))
+                .append(",\"pwm\":").append(status.pwm())
+                .append(",\"latched\":").append(status.latched())
+                .append('}')
+                .toString();
+    }
+
     public static String toJson(DashboardSnapshot snapshot) {
         Objects.requireNonNull(snapshot, "snapshot must not be null");
         StringBuilder sb = new StringBuilder(512);
         sb.append('{');
         sb.append("\"latestEvent\":")
                 .append(snapshot.latestEvent() != null ? toJson(snapshot.latestEvent()) : "null");
+        sb.append(",\"latestMotorStatus\":")
+                .append(snapshot.latestMotorStatus() != null ? toJson(snapshot.latestMotorStatus()) : "null");
+        sb.append(",\"latestMotorStatusUpdatedAt\":")
+                .append(snapshot.latestMotorStatusUpdatedAt() != null
+                        ? quote(snapshot.latestMotorStatusUpdatedAt().toString())
+                        : "null");
         sb.append(",\"recentReadings\":");
         appendReadingList(sb, snapshot.recentReadings());
         sb.append(",\"topSeverityEvents\":");
