@@ -1,6 +1,7 @@
 package com.edgeguard.web;
 
 import com.edgeguard.model.ClassificationEvent;
+import com.edgeguard.model.CommandAck;
 import com.edgeguard.model.MotorProtectionStatus;
 import com.edgeguard.model.VibrationClass;
 import com.edgeguard.model.VibrationReading;
@@ -78,6 +79,20 @@ public final class JsonSerializer {
                 .append(",\"latched\":").append(status.latched())
                 .append('}')
                 .toString();
+    }
+
+    public static String toJson(CommandAck ack) {
+        Objects.requireNonNull(ack, "ack must not be null");
+        StringBuilder sb = new StringBuilder(256);
+        sb.append('{')
+                .append("\"seq\":").append(ack.seq())
+                .append(",\"accepted\":").append(ack.accepted())
+                .append(",\"reason\":").append(ack.reason() != null ? quote(ack.reason()) : "null")
+                .append(",\"requestedPwm\":").append(ack.requestedPwm())
+                .append(",\"motorStatus\":")
+                .append(ack.motorStatus() != null ? toJson(ack.motorStatus()) : "null")
+                .append('}');
+        return sb.toString();
     }
 
     public static String toJson(DashboardSnapshot snapshot) {

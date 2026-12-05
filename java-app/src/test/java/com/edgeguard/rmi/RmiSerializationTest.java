@@ -1,6 +1,8 @@
 package com.edgeguard.rmi;
 
 import com.edgeguard.model.ClassificationEvent;
+import com.edgeguard.model.CommandAck;
+import com.edgeguard.model.MotorCommand;
 import com.edgeguard.model.MotorProtectionStatus;
 import com.edgeguard.model.MotorProtectionStatus.MotorStatus;
 import com.edgeguard.model.MotorProtectionStatus.ProtectionState;
@@ -82,6 +84,26 @@ class RmiSerializationTest {
         assertNull(restoredEmpty.latestMotorStatus());
         assertNull(restoredEmpty.latestMotorStatusUpdatedAt());
         assertEquals(0L, restoredEmpty.classificationCounts().get(VibrationClass.BASELINE));
+    }
+
+    @Test
+    void roundTripsMotorCommandAndCommandAck() throws Exception {
+        MotorCommand start = MotorCommand.start(1L);
+        MotorCommand stop = MotorCommand.stop(2L);
+        MotorCommand setPwm = MotorCommand.setPwm(3L, 180);
+
+        assertEquals(start, roundTrip(start, MotorCommand.class));
+        assertEquals(stop, roundTrip(stop, MotorCommand.class));
+        assertEquals(setPwm, roundTrip(setPwm, MotorCommand.class));
+
+        CommandAck ack = new CommandAck(
+                3L,
+                true,
+                "ok",
+                new MotorProtectionStatus(MotorStatus.RUNNING, ProtectionState.NORMAL, 180, false),
+                180
+        );
+        assertEquals(ack, roundTrip(ack, CommandAck.class));
     }
 
     private static <T> T roundTrip(T value, Class<T> type) throws IOException, ClassNotFoundException {

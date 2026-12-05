@@ -1,6 +1,8 @@
 package com.edgeguard.rmi;
 
 import com.edgeguard.model.ClassificationEvent;
+import com.edgeguard.model.CommandAck;
+import com.edgeguard.model.MotorCommand;
 import com.edgeguard.model.MotorProtectionStatus;
 import com.edgeguard.model.TelemetryPacket;
 import com.edgeguard.model.VibrationClass;
@@ -30,6 +32,17 @@ public interface CollisionAlertService extends Remote {
      * or classification event.
      */
     void updateMotorStatus(MotorProtectionStatus status) throws RemoteException;
+
+    /**
+     * Registers the bridge's {@link MotorCommandTarget} callback for downlink motor commands.
+     */
+    void registerCommandTarget(MotorCommandTarget target) throws RemoteException;
+
+    /**
+     * Sends a motor command to the connected ESP32 via the registered {@link MotorCommandTarget}
+     * and returns the sequence-correlated {@link CommandAck}.
+     */
+    CommandAck sendMotorCommand(MotorCommand.CommandType type, Integer pwm) throws RemoteException;
 
     /**
      * Returns an immutable live snapshot from the in-memory monitor.

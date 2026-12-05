@@ -20,3 +20,5 @@ java-app/data/
 *.bin
 *.elf
 
+# Arduino generated build artifacts
+firmware/sketch_dec4a/build/

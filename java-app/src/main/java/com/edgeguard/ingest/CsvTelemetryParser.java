@@ -1,6 +1,7 @@
 package com.edgeguard.ingest;
 
 import com.edgeguard.model.ClassificationEvent;
+import com.edgeguard.model.CommandAck;
 import com.edgeguard.model.MotorProtectionStatus;
 import com.edgeguard.model.MotorProtectionStatus.MotorStatus;
 import com.edgeguard.model.MotorProtectionStatus.ProtectionState;
@@ -25,6 +26,7 @@ public final class CsvTelemetryParser implements TelemetryParser {
     private static final int BASE_COLUMNS = 5;
     private static final int EXTENDED_COLUMNS = 9;
     private static final int STATUS_COLUMNS = 6;
+    private static final int ACK_COLUMNS = 9;
 
     private final Clock clock;
 
@@ -143,6 +145,78 @@ public final class CsvTelemetryParser implements TelemetryParser {
         boolean latched = parseLatched(tokens[5]);
 
         return new MotorProtectionStatus(motorStatus, protectionState, pwm, latched);
+    }
+
+    /**
+     * Returns {@code true} if the frame is an {@code ACK,...} command acknowledgement frame.
+     */
+    public boolean isAckFrame(String rawLine) {
+        if (rawLine == null) {
+            return false;
+        }
+        return rawLine.trim().startsWith("ACK,");
+    }
+
+    /**
+     * Parses a 9-column command acknowledgement frame:
+     * {@code ACK,seq,ACCEPTED|REJECTED,reason,motor_status,protection_state,applied_pwm,requested_pwm,latched}.
+     */
+    public CommandAck parseAckFrame(String rawLine) throws TelemetryParseException {
+        if (rawLine == null || rawLine.isBlank()) {
+            throw new TelemetryParseException("ACK line must not be null or blank");
+        }
+
+        String sanitized = rawLine.endsWith("\r")
+                ? rawLine.substring(0, rawLine.length() - 1)
+                : rawLine;
+
+        String[] tokens = sanitized.split(",", -1);
+        if (tokens.length != ACK_COLUMNS) {
+            throw new TelemetryParseException(
+                    "Expected " + ACK_COLUMNS + " ACK CSV columns but found " + tokens.length);
+        }
+
+        for (int i = 0; i < tokens.length; i++) {
+            tokens[i] = tokens[i].trim();
+            if (tokens[i].isEmpty()) {
+                throw new TelemetryParseException("ACK column at index " + i + " must not be empty");
+            }
+        }
+
+        if (!"ACK".equals(tokens[0])) {
+            throw new TelemetryParseException("Expected ACK prefix but found '" + tokens[0] + "'");
+        }
+
+        long seq = parsePositiveLong(tokens[1], "seq");
+        boolean accepted = switch (tokens[2].toUpperCase(Locale.ROOT)) {
+            case "ACCEPTED" -> true;
+            case "REJECTED" -> false;
+            default -> throw new TelemetryParseException("Invalid ACK outcome: '" + tokens[2] + "'");
+        };
+        String reason = tokens[3];
+        MotorStatus motorStatus = MotorStatus.fromString(tokens[4])
+                .orElseThrow(() -> new TelemetryParseException("Unknown motor_status: '" + tokens[4] + "'"));
+        ProtectionState protectionState = ProtectionState.fromString(tokens[5])
+                .orElseThrow(() -> new TelemetryParseException("Unknown protection_state: '" + tokens[5] + "'"));
+        int appliedPwm = parsePwm(tokens[6]);
+        int requestedPwm = parsePwm(tokens[7]);
+        boolean latched = parseLatched(tokens[8]);
+
+        return new CommandAck(
+                seq,
+                accepted,
+                reason,
+                new MotorProtectionStatus(motorStatus, protectionState, appliedPwm, latched),
+                requestedPwm
+        );
+    }
+
+    private static long parsePositiveLong(String token, String fieldName) throws TelemetryParseException {
+        long value = parseNonNegativeLong(token, fieldName);
+        if (value <= 0) {
+            throw new TelemetryParseException(fieldName + " must be positive: " + value);
+        }
+        return value;
     }
 
     private static int parsePwm(String token) throws TelemetryParseException {

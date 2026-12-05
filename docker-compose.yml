@@ -1,5 +1,7 @@
 services:
   edgeguard-backend:
+    env_file:
+      - .env
     build:
       context: ./java-app
       dockerfile: Dockerfile
