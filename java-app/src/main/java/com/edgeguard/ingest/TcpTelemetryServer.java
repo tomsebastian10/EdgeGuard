@@ -9,6 +9,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.Set;
@@ -29,17 +30,24 @@ public final class TcpTelemetryServer implements AutoCloseable {
 
     public static final int DEFAULT_PORT = 5050;
     public static final String DEFAULT_BIND_ADDRESS = "0.0.0.0";
+    public static final int DEFAULT_MAX_CLIENTS = 16;
+    public static final int DEFAULT_SOCKET_READ_TIMEOUT_MS = 30_000;
+    public static final int MAX_LINE_LENGTH = 256;
 
     private static final int ACCEPT_BACKLOG = 50;
+    private static final int OVERSIZED_DRAIN_LIMIT = 4096;
     private static final Logger LOGGER = Logger.getLogger(TcpTelemetryServer.class.getName());
 
     private final String bindAddress;
     private final int configuredPort;
     private final TelemetryParser parser;
     private final TelemetryListener listener;
+    private final int maxClients;
+    private final int socketReadTimeoutMs;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Set<Socket> activeClients = ConcurrentHashMap.newKeySet();
+    private final Object clientGate = new Object();
 
     private volatile ServerSocket serverSocket;
     private volatile ExecutorService clientExecutor;
@@ -55,6 +63,16 @@ public final class TcpTelemetryServer implements AutoCloseable {
 
     public TcpTelemetryServer(
             String bindAddress, int port, TelemetryParser parser, TelemetryListener listener) {
+        this(bindAddress, port, parser, listener, DEFAULT_MAX_CLIENTS, DEFAULT_SOCKET_READ_TIMEOUT_MS);
+    }
+
+    public TcpTelemetryServer(
+            String bindAddress,
+            int port,
+            TelemetryParser parser,
+            TelemetryListener listener,
+            int maxClients,
+            int socketReadTimeoutMs) {
         Objects.requireNonNull(bindAddress, "bindAddress must not be null");
         if (bindAddress.isBlank()) {
             throw new IllegalArgumentException("bindAddress must not be blank");
@@ -62,10 +80,18 @@ public final class TcpTelemetryServer implements AutoCloseable {
         if (port < 0 || port > 65535) {
             throw new IllegalArgumentException("port must be between 0 and 65535: " + port);
         }
+        if (maxClients <= 0) {
+            throw new IllegalArgumentException("maxClients must be positive: " + maxClients);
+        }
+        if (socketReadTimeoutMs <= 0) {
+            throw new IllegalArgumentException("socketReadTimeoutMs must be positive: " + socketReadTimeoutMs);
+        }
         this.bindAddress = bindAddress.trim();
         this.configuredPort = port;
         this.parser = Objects.requireNonNull(parser, "parser must not be null");
         this.listener = Objects.requireNonNull(listener, "listener must not be null");
+        this.maxClients = maxClients;
+        this.socketReadTimeoutMs = socketReadTimeoutMs;
     }
 
     /**
@@ -109,6 +135,14 @@ public final class TcpTelemetryServer implements AutoCloseable {
         return running.get();
     }
 
+    public int getActiveClientCount() {
+        return activeClients.size();
+    }
+
+    public int getMaxClients() {
+        return maxClients;
+    }
+
     private void acceptLoop() {
         ServerSocket socket = this.serverSocket;
         while (running.get() && socket != null && !socket.isClosed()) {
@@ -118,7 +152,22 @@ public final class TcpTelemetryServer implements AutoCloseable {
                     closeQuietly(clientSocket);
                     break;
                 }
-                activeClients.add(clientSocket);
+                boolean accepted;
+                synchronized (clientGate) {
+                    if (activeClients.size() >= maxClients) {
+                        accepted = false;
+                    } else {
+                        activeClients.add(clientSocket);
+                        accepted = true;
+                    }
+                }
+                if (!accepted) {
+                    LOGGER.log(Level.WARNING,
+                            "Rejecting TCP client {0}: max concurrent clients ({1}) reached",
+                            new Object[]{String.valueOf(clientSocket.getRemoteSocketAddress()), String.valueOf(maxClients)});
+                    closeQuietly(clientSocket);
+                    continue;
+                }
                 clientExecutor.execute(() -> handleClient(clientSocket));
             } catch (SocketException e) {
                 if (running.get()) {
@@ -138,12 +187,37 @@ public final class TcpTelemetryServer implements AutoCloseable {
         try (clientSocket;
              BufferedReader reader = new BufferedReader(
                      new InputStreamReader(clientSocket.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while (running.get() && (line = reader.readLine()) != null) {
+            clientSocket.setSoTimeout(socketReadTimeoutMs);
+            while (running.get()) {
+                LineReadResult result = readBoundedLine(reader);
+                if (result.status() == LineStatus.EOF) {
+                    break;
+                }
+                if (result.status() == LineStatus.INCOMPLETE) {
+                    LOGGER.log(Level.WARNING, "Incomplete telemetry line (missing newline) from {0}; closing",
+                            remoteAddress);
+                    break;
+                }
+                if (result.status() == LineStatus.OVERSIZED) {
+                    LOGGER.log(Level.WARNING, "Oversized telemetry line (> {0} chars) from {1}; rejected",
+                            new Object[]{String.valueOf(MAX_LINE_LENGTH), remoteAddress});
+                    continue;
+                }
+                if (result.status() == LineStatus.UNTERMINATED_FLOOD) {
+                    LOGGER.log(Level.WARNING, "Unterminated oversized stream from {0}; closing connection",
+                            remoteAddress);
+                    break;
+                }
+                String line = result.line();
                 if (line.isBlank()) {
                     continue;
                 }
                 processLine(line, remoteAddress);
+            }
+        } catch (SocketTimeoutException e) {
+            if (running.get()) {
+                LOGGER.log(Level.WARNING, "Client {0} read timed out after {1} ms; closing connection",
+                        new Object[]{remoteAddress, String.valueOf(socketReadTimeoutMs)});
             }
         } catch (IOException e) {
             if (running.get()) {
@@ -151,8 +225,67 @@ public final class TcpTelemetryServer implements AutoCloseable {
                         new Object[]{remoteAddress, e.getMessage()});
             }
         } finally {
-            activeClients.remove(clientSocket);
+            synchronized (clientGate) {
+                activeClients.remove(clientSocket);
+            }
             LOGGER.log(Level.FINE, "Client disconnected: {0}", remoteAddress);
+        }
+    }
+
+    private static LineReadResult readBoundedLine(BufferedReader reader) throws IOException {
+        StringBuilder sb = new StringBuilder(96);
+        while (true) {
+            int ch = reader.read();
+            if (ch == -1) {
+                if (sb.length() == 0) {
+                    return LineReadResult.eof();
+                }
+                return LineReadResult.incomplete();
+            }
+            if (ch == '\n') {
+                return LineReadResult.ok(sb.toString());
+            }
+            if (sb.length() >= MAX_LINE_LENGTH) {
+                int drained = 0;
+                while (drained < OVERSIZED_DRAIN_LIMIT) {
+                    int next = reader.read();
+                    if (next == -1) {
+                        return LineReadResult.eof();
+                    }
+                    if (next == '\n') {
+                        return LineReadResult.oversized();
+                    }
+                    drained++;
+                }
+                return LineReadResult.unterminatedFlood();
+            }
+            sb.append((char) ch);
+        }
+    }
+
+    private enum LineStatus {
+        OK, EOF, INCOMPLETE, OVERSIZED, UNTERMINATED_FLOOD
+    }
+
+    private record LineReadResult(LineStatus status, String line) {
+        static LineReadResult ok(String line) {
+            return new LineReadResult(LineStatus.OK, line);
+        }
+
+        static LineReadResult eof() {
+            return new LineReadResult(LineStatus.EOF, null);
+        }
+
+        static LineReadResult incomplete() {
+            return new LineReadResult(LineStatus.INCOMPLETE, null);
+        }
+
+        static LineReadResult oversized() {
+            return new LineReadResult(LineStatus.OVERSIZED, null);
+        }
+
+        static LineReadResult unterminatedFlood() {
+            return new LineReadResult(LineStatus.UNTERMINATED_FLOOD, null);
         }
     }
 

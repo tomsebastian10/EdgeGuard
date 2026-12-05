@@ -185,6 +185,82 @@ class TcpTelemetryServerTest {
         });
     }
 
+    @Test
+    void enforcesMaxConcurrentClientLimitAndCleansUpOnDisconnect() throws Exception {
+        try (TcpTelemetryServer server = new TcpTelemetryServer(
+                "127.0.0.1", 0, new CsvTelemetryParser(), processingService, 2, 5_000)) {
+            server.start();
+            int port = server.getLocalPort();
+            assertEquals(2, server.getMaxClients());
+
+            Socket c1 = new Socket("127.0.0.1", port);
+            Socket c2 = new Socket("127.0.0.1", port);
+            try {
+                awaitCondition(() -> server.getActiveClientCount() == 2, Duration.ofSeconds(2));
+
+                // 3rd connection should be closed immediately by the server.
+                try (Socket c3 = new Socket("127.0.0.1", port)) {
+                    c3.setSoTimeout(1000);
+                    assertEquals(-1, c3.getInputStream().read());
+                }
+                assertEquals(2, server.getActiveClientCount());
+            } finally {
+                c1.close();
+                c2.close();
+            }
+
+            awaitCondition(() -> server.getActiveClientCount() == 0, Duration.ofSeconds(2));
+
+            // After cleanup, a new client can connect and submit valid telemetry.
+            sendLines(port, "1000,1,normal,0.05,0.9");
+            awaitCondition(() -> totalCount(repository.getClassificationCounts()) == 1L, Duration.ofSeconds(2));
+        }
+    }
+
+    @Test
+    void rejectsOversizedAndIncompleteLinesWithoutCrashing() throws Exception {
+        try (TcpTelemetryServer server = new TcpTelemetryServer(0, new CsvTelemetryParser(), processingService)) {
+            server.start();
+            int port = server.getLocalPort();
+
+            String oversized = "1000,2,abnormal,0.14," + "9".repeat(TcpTelemetryServer.MAX_LINE_LENGTH + 40);
+            sendLines(port,
+                    oversized,
+                    "2000,2,abnormal,0.14,10.5"
+            );
+
+            // Also send an incomplete line (EOF without trailing newline).
+            try (Socket socket = new Socket("127.0.0.1", port)) {
+                socket.getOutputStream().write("3000,1,normal,0.05,1.0".getBytes(StandardCharsets.UTF_8));
+                socket.getOutputStream().flush();
+            }
+
+            awaitCondition(() -> totalCount(repository.getClassificationCounts()) == 1L, Duration.ofSeconds(2));
+            assertEquals(1L, monitor.getClassificationCounts().get(VibrationClass.ABNORMAL));
+            assertEquals(0L, monitor.getClassificationCounts().get(VibrationClass.NORMAL));
+            assertTrue(server.isRunning());
+        }
+    }
+
+    @Test
+    void closesIdleClientAfterSocketReadTimeout() throws Exception {
+        try (TcpTelemetryServer server = new TcpTelemetryServer(
+                "127.0.0.1", 0, new CsvTelemetryParser(), processingService, 4, 200)) {
+            server.start();
+            int port = server.getLocalPort();
+
+            try (Socket idle = new Socket("127.0.0.1", port)) {
+                idle.setSoTimeout(2000);
+                awaitCondition(() -> server.getActiveClientCount() == 1, Duration.ofSeconds(2));
+                // Server should close the idle socket after ~200ms timeout.
+                assertEquals(-1, idle.getInputStream().read());
+            }
+
+            awaitCondition(() -> server.getActiveClientCount() == 0, Duration.ofSeconds(2));
+            assertTrue(server.isRunning());
+        }
+    }
+
     private static void sendLines(int port, String... lines) throws IOException {
         try (Socket socket = new Socket("127.0.0.1", port);
              BufferedWriter writer = new BufferedWriter(
