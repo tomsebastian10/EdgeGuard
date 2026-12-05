@@ -4,11 +4,13 @@ import java.io.Serializable;
 import java.util.Objects;
 
 /**
- * Immutable telemetry packet pairing a window's vibration features with its TinyML classification.
+ * Immutable telemetry packet pairing a window's vibration features with its TinyML classification
+ * and optional ESP32 motor-protection status.
  */
 public record TelemetryPacket(
         VibrationReading reading,
-        ClassificationEvent event
+        ClassificationEvent event,
+        MotorProtectionStatus motorStatus
 ) implements Serializable {
     private static final long serialVersionUID = 1L;
     public TelemetryPacket {
@@ -18,6 +20,10 @@ public record TelemetryPacket(
             throw new IllegalArgumentException(
                     "reading.timeMs (" + reading.timeMs() + ") must match event.timeMs (" + event.timeMs() + ")");
         }
+    }
+
+    public TelemetryPacket(VibrationReading reading, ClassificationEvent event) {
+        this(reading, event, null);
     }
 }
 

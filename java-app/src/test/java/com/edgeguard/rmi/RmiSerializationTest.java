@@ -1,6 +1,9 @@
 package com.edgeguard.rmi;
 
 import com.edgeguard.model.ClassificationEvent;
+import com.edgeguard.model.MotorProtectionStatus;
+import com.edgeguard.model.MotorProtectionStatus.MotorStatus;
+import com.edgeguard.model.MotorProtectionStatus.ProtectionState;
 import com.edgeguard.model.TelemetryPacket;
 import com.edgeguard.model.VibrationClass;
 import com.edgeguard.model.VibrationReading;
@@ -41,10 +44,13 @@ class RmiSerializationTest {
     void roundTripsTelemetryPacket() throws Exception {
         VibrationReading reading = new VibrationReading(5000L, 0.45, 18.2, NOW);
         ClassificationEvent event = new ClassificationEvent(5000L, VibrationClass.ABNORMAL, NOW, 77.2);
-        TelemetryPacket original = new TelemetryPacket(reading, event);
+        MotorProtectionStatus motor = new MotorProtectionStatus(
+                MotorStatus.OFF, ProtectionState.ABNORMAL, 0, true);
+        TelemetryPacket original = new TelemetryPacket(reading, event, motor);
 
         TelemetryPacket restored = roundTrip(original, TelemetryPacket.class);
         assertEquals(original, restored);
+        assertEquals(motor, restored.motorStatus());
     }
 
     @Test
@@ -52,21 +58,29 @@ class RmiSerializationTest {
         VibrationReading r1 = new VibrationReading(1000L, 0.01, 0.2, NOW);
         VibrationReading r2 = new VibrationReading(2000L, 0.42, 14.0, NOW.plusMillis(1000));
         ClassificationEvent e2 = new ClassificationEvent(2000L, VibrationClass.ABNORMAL, NOW.plusMillis(1000), 72.4);
+        MotorProtectionStatus motor = new MotorProtectionStatus(
+                MotorStatus.RUNNING, ProtectionState.WARNING, 95, false);
 
         DashboardSnapshot populated = new DashboardSnapshot(
                 List.of(r1, r2),
                 List.of(e2),
                 Map.of(VibrationClass.BASELINE, 1L, VibrationClass.ABNORMAL, 1L),
-                e2
+                e2,
+                motor,
+                NOW.plusMillis(1000)
         );
         DashboardSnapshot restoredPopulated = roundTrip(populated, DashboardSnapshot.class);
         assertEquals(populated, restoredPopulated);
+        assertEquals(motor, restoredPopulated.latestMotorStatus());
+        assertEquals(NOW.plusMillis(1000), restoredPopulated.latestMotorStatusUpdatedAt());
         assertEquals(0L, restoredPopulated.classificationCounts().get(VibrationClass.NORMAL));
 
         DashboardSnapshot empty = new DashboardSnapshot(List.of(), List.of(), Map.of(), null);
         DashboardSnapshot restoredEmpty = roundTrip(empty, DashboardSnapshot.class);
         assertEquals(empty, restoredEmpty);
         assertNull(restoredEmpty.latestEvent());
+        assertNull(restoredEmpty.latestMotorStatus());
+        assertNull(restoredEmpty.latestMotorStatusUpdatedAt());
         assertEquals(0L, restoredEmpty.classificationCounts().get(VibrationClass.BASELINE));
     }
 

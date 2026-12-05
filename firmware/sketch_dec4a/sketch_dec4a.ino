@@ -3,6 +3,9 @@
 #include <math.h>
 #include "secrets.h"
 
+// Set to 0 to disable Serial protection simulation commands for deployment builds
+#define ENABLE_PROTECTION_SIMULATION 1
+
 #define ENA 25
 #define IN1 26
 #define IN2 27
@@ -11,7 +14,18 @@ const int MPU_ADDR = 0x68;
 const int WIN_SIZE = 32;
 const int NUM_FEATS = 5;
 const int NUM_CLASSES = 3;
-const int MOTOR_PWM = 150;
+
+const int MOTOR_PWM_NORMAL = 150;
+const int MOTOR_PWM_WARNING = 95;
+const int MOTOR_PWM_STOP = 0;
+const uint32_t SENSOR_FAULT_TIMEOUT_MS = 500;
+
+enum ProtectionState {
+  PROT_NORMAL = 0,
+  PROT_WARNING = 1,
+  PROT_ABNORMAL = 2,
+  PROT_SENSOR_FAULT = 3
+};
 
 const float FEAT_MU[NUM_FEATS] = {
   0.06001691f, 0.20573342f, 0.06001691f, 4.84944805f, 17.46982860f
@@ -38,6 +52,17 @@ float gyro_buf[WIN_SIZE];
 int buf_idx = 0;
 uint32_t last_ms = 0;
 
+ProtectionState protectionState = PROT_NORMAL;
+bool motorEnabled = false;
+bool protectionLatched = false;
+int consecutiveAbnormal = 0;
+int currentMotorPwm = 0;
+bool simMode = false;
+bool simSensorFault = false;
+bool hasEverReadValidSample = false;
+bool sensorHealthy = false;
+uint32_t lastValidSampleMs = 0;
+
 const uint32_t WIFI_CONNECT_TIMEOUT_MS = 5000;
 const uint32_t TCP_CONNECT_TIMEOUT_MS = 1500;
 const uint32_t TCP_WRITE_TIMEOUT_S = 1;
@@ -61,8 +86,26 @@ void connectWifiBounded() {
   }
 }
 
-void sendTelemetryTcp(uint32_t now_ms, int pred, const char* label, float a_std, float g_std) {
-  if (WiFi.status() != WL_CONNECTED) {
+const char* motorStatusLabel() {
+  return (motorEnabled && currentMotorPwm > 0) ? "RUNNING" : "OFF";
+}
+
+const char* protectionStateLabel(ProtectionState state) {
+  switch (state) {
+    case PROT_WARNING:
+      return "WARNING";
+    case PROT_ABNORMAL:
+      return "ABNORMAL";
+    case PROT_SENSOR_FAULT:
+      return "SENSOR_FAULT";
+    case PROT_NORMAL:
+    default:
+      return "NORMAL";
+  }
+}
+
+void writeTcpPayload(const char* payload, int len) {
+  if (WiFi.status() != WL_CONNECTED || len <= 0) {
     return;
   }
 
@@ -82,13 +125,6 @@ void sendTelemetryTcp(uint32_t now_ms, int pred, const char* label, float a_std,
     Serial.println("TCP:CONNECTED");
   }
 
-  char payload[96];
-  int len = snprintf(payload, sizeof(payload), "%lu,%d,%s,%.4f,%.2f\n",
-                     (unsigned long)now_ms, pred, label, a_std, g_std);
-  if (len <= 0 || len >= (int)sizeof(payload)) {
-    return;
-  }
-
   size_t written = tcpClient.write((const uint8_t*)payload, (size_t)len);
   if (written != (size_t)len) {
     Serial.print("TCP:WRITE_FAILED bytes=");
@@ -100,21 +136,275 @@ void sendTelemetryTcp(uint32_t now_ms, int pred, const char* label, float a_std,
   }
 }
 
+void sendTelemetryTcp(uint32_t now_ms, int pred, const char* label, float a_std, float g_std) {
+  char payload[160];
+  int len;
+  if (!simMode) {
+    len = snprintf(payload, sizeof(payload), "%lu,%d,%s,%.4f,%.2f,%s,%s,%d,%d\n",
+                   (unsigned long)now_ms, pred, label, a_std, g_std,
+                   motorStatusLabel(), protectionStateLabel(protectionState),
+                   currentMotorPwm, protectionLatched ? 1 : 0);
+  } else {
+    len = snprintf(payload, sizeof(payload), "%lu,%d,%s,%.4f,%.2f\n",
+                   (unsigned long)now_ms, pred, label, a_std, g_std);
+  }
+  if (len <= 0 || len >= (int)sizeof(payload)) {
+    return;
+  }
+  writeTcpPayload(payload, len);
+}
+
+void sendMotorStatusTcp() {
+  char payload[96];
+  int len = snprintf(payload, sizeof(payload), "STATUS,%lu,%s,%s,%d,%d\n",
+                     (unsigned long)millis(),
+                     motorStatusLabel(),
+                     protectionStateLabel(protectionState),
+                     currentMotorPwm,
+                     protectionLatched ? 1 : 0);
+  if (len <= 0 || len >= (int)sizeof(payload)) {
+    return;
+  }
+  writeTcpPayload(payload, len);
+}
+
 int16_t readWord() {
   uint8_t high = Wire.read();
   uint8_t low = Wire.read();
   return (int16_t)((high << 8) | low);
 }
 
-void setMotorRunning(bool run) {
-  if (run) {
-    digitalWrite(IN1, HIGH);
-    digitalWrite(IN2, LOW);
-    analogWrite(ENA, MOTOR_PWM);
-  } else {
+void applyMotorPwm(int pwm) {
+  int clamped = pwm;
+  if (clamped < 0) clamped = 0;
+  if (clamped > 255) clamped = 255;
+
+  currentMotorPwm = clamped;
+  if (clamped == 0) {
     analogWrite(ENA, 0);
     digitalWrite(IN1, LOW);
     digitalWrite(IN2, LOW);
+  } else {
+    digitalWrite(IN1, HIGH);
+    digitalWrite(IN2, LOW);
+    analogWrite(ENA, clamped);
+  }
+}
+
+void syncMotorOutput() {
+  if (!motorEnabled || protectionLatched || !sensorHealthy ||
+      protectionState == PROT_ABNORMAL || protectionState == PROT_SENSOR_FAULT) {
+    applyMotorPwm(MOTOR_PWM_STOP);
+    return;
+  }
+
+  if (protectionState == PROT_WARNING) {
+    applyMotorPwm(MOTOR_PWM_WARNING);
+  } else {
+    applyMotorPwm(MOTOR_PWM_NORMAL);
+  }
+}
+
+void enterSensorFault(bool isSimulated) {
+  sensorHealthy = false;
+  motorEnabled = false;
+  protectionLatched = true;
+  consecutiveAbnormal = 0;
+  applyMotorPwm(MOTOR_PWM_STOP);
+
+  if (protectionState != PROT_SENSOR_FAULT) {
+    protectionState = PROT_SENSOR_FAULT;
+    if (isSimulated) {
+      Serial.println("SIM:PROT:SENSOR_FAULT");
+    } else {
+      Serial.println("PROT:SENSOR_FAULT");
+      sendMotorStatusTcp();
+    }
+  }
+}
+
+void applyProtectionPrediction(int pred, bool isSimulated) {
+  if (protectionLatched || protectionState == PROT_ABNORMAL || protectionState == PROT_SENSOR_FAULT) {
+    motorEnabled = false;
+    applyMotorPwm(MOTOR_PWM_STOP);
+    return;
+  }
+
+  if (pred < 0 || pred >= NUM_CLASSES) {
+    protectionState = PROT_ABNORMAL;
+    protectionLatched = true;
+    motorEnabled = false;
+    consecutiveAbnormal = 0;
+    applyMotorPwm(MOTOR_PWM_STOP);
+    Serial.println(isSimulated ? "SIM:PROT:ABNORMAL_LATCHED" : "PROT:ABNORMAL_LATCHED");
+    if (!isSimulated) {
+      sendMotorStatusTcp();
+    }
+    return;
+  }
+
+  if (pred == 2) {
+    consecutiveAbnormal++;
+    if (consecutiveAbnormal == 1) {
+      bool transitioned = (protectionState != PROT_WARNING);
+      if (transitioned) {
+        protectionState = PROT_WARNING;
+        Serial.println(isSimulated ? "SIM:PROT:WARNING" : "PROT:WARNING");
+      }
+      syncMotorOutput();
+      if (!isSimulated && transitioned) {
+        sendMotorStatusTcp();
+      }
+    } else {
+      protectionState = PROT_ABNORMAL;
+      protectionLatched = true;
+      motorEnabled = false;
+      applyMotorPwm(MOTOR_PWM_STOP);
+      Serial.println(isSimulated ? "SIM:PROT:ABNORMAL_LATCHED" : "PROT:ABNORMAL_LATCHED");
+      if (!isSimulated) {
+        sendMotorStatusTcp();
+      }
+    }
+    return;
+  }
+
+  // Normal (1) or Baseline (0) prediction
+  consecutiveAbnormal = 0;
+  if (protectionState == PROT_WARNING) {
+    protectionState = PROT_NORMAL;
+    Serial.println(isSimulated ? "SIM:PROT:NORMAL" : "PROT:NORMAL");
+    syncMotorOutput();
+    if (!isSimulated) {
+      sendMotorStatusTcp();
+    }
+  }
+}
+
+void handleManualStart() {
+  if (protectionLatched || protectionState == PROT_ABNORMAL || protectionState == PROT_SENSOR_FAULT) {
+    Serial.println("CMD:START_REFUSED protection_latched");
+    return;
+  }
+  bool sensorFresh = hasEverReadValidSample &&
+                     sensorHealthy &&
+                     ((millis() - lastValidSampleMs) < SENSOR_FAULT_TIMEOUT_MS);
+  if (!sensorFresh) {
+    Serial.println("CMD:START_REFUSED sensor_unhealthy");
+    return;
+  }
+  motorEnabled = true;
+  syncMotorOutput();
+  Serial.println("CMD:MOTOR_ON");
+  if (!simMode) {
+    sendMotorStatusTcp();
+  }
+}
+
+void handleManualStop() {
+  motorEnabled = false;
+  applyMotorPwm(MOTOR_PWM_STOP);
+  Serial.println("CMD:MOTOR_OFF");
+  if (!simMode) {
+    sendMotorStatusTcp();
+  }
+}
+
+void handleManualReset() {
+  bool realSensorHealthy = hasEverReadValidSample &&
+                           ((millis() - lastValidSampleMs) < SENSOR_FAULT_TIMEOUT_MS);
+  if (!realSensorHealthy) {
+    Serial.println("CMD:RESET_REFUSED sensor_unhealthy");
+    return;
+  }
+
+  simSensorFault = false;
+  sensorHealthy = true;
+  protectionLatched = false;
+  consecutiveAbnormal = 0;
+  motorEnabled = false;
+  protectionState = PROT_NORMAL;
+  applyMotorPwm(MOTOR_PWM_STOP);
+  Serial.println("PROT:MANUAL_RESET");
+  if (!simMode) {
+    sendMotorStatusTcp();
+  }
+}
+
+void handleSerialCommand(char cmd) {
+  if (cmd == '\r' || cmd == '\n' || cmd == ' ') {
+    return;
+  }
+
+  switch (cmd) {
+    case '1':
+      handleManualStart();
+      break;
+    case '0':
+      handleManualStop();
+      break;
+    case 'R':
+    case 'r':
+      handleManualReset();
+      break;
+#if ENABLE_PROTECTION_SIMULATION
+    case 'T':
+    case 't':
+      simMode = true;
+      Serial.println("SIM:MODE_ON");
+      break;
+    case 'X':
+    case 'x':
+      simMode = false;
+      simSensorFault = false;
+      motorEnabled = false;
+      applyMotorPwm(MOTOR_PWM_STOP);
+      if (!protectionLatched) {
+        protectionState = PROT_NORMAL;
+        consecutiveAbnormal = 0;
+      }
+      Serial.println("SIM:MODE_OFF");
+      sendMotorStatusTcp();
+      break;
+    case 'W':
+    case 'w':
+      if (!simMode) {
+        Serial.println("SIM:REFUSED send_T_first");
+      } else {
+        Serial.println("SIM:INJECT_ABNORMAL");
+        applyProtectionPrediction(2, true);
+      }
+      break;
+    case 'A':
+    case 'a':
+      if (!simMode) {
+        Serial.println("SIM:REFUSED send_T_first");
+      } else {
+        Serial.println("SIM:INJECT_ABNORMAL");
+        applyProtectionPrediction(2, true);
+      }
+      break;
+    case 'N':
+    case 'n':
+      if (!simMode) {
+        Serial.println("SIM:REFUSED send_T_first");
+      } else {
+        Serial.println("SIM:INJECT_NORMAL");
+        applyProtectionPrediction(1, true);
+      }
+      break;
+    case 'F':
+    case 'f':
+      if (!simMode) {
+        Serial.println("SIM:REFUSED send_T_first");
+      } else {
+        simSensorFault = true;
+        Serial.println("SIM:INJECT_SENSOR_FAULT");
+        enterSensorFault(true);
+      }
+      break;
+#endif
+    default:
+      break;
   }
 }
 
@@ -212,7 +502,8 @@ void setup() {
   pinMode(ENA, OUTPUT);
   pinMode(IN1, OUTPUT);
   pinMode(IN2, OUTPUT);
-  setMotorRunning(true);
+  motorEnabled = false;
+  applyMotorPwm(MOTOR_PWM_STOP);
 
   Wire.beginTransmission(MPU_ADDR);
   Wire.write(0x6B);
@@ -220,24 +511,25 @@ void setup() {
   Wire.endTransmission(true);
 
   connectWifiBounded();
+  lastValidSampleMs = millis();
 }
 
 void loop() {
-  if (Serial.available() > 0) {
-    char cmd = Serial.read();
-    if (cmd == '1') {
-      setMotorRunning(true);
-      Serial.println("CMD:MOTOR_ON");
-    } else if (cmd == '0') {
-      setMotorRunning(false);
-      Serial.println("CMD:MOTOR_OFF");
-    }
+  while (Serial.available() > 0) {
+    char cmd = (char)Serial.read();
+    handleSerialCommand(cmd);
   }
 
   uint32_t now_ms = 0;
   float a_mag = 0.0f, g_mag = 0.0f;
 
   if (readValidSample(now_ms, a_mag, g_mag)) {
+    lastValidSampleMs = now_ms;
+    hasEverReadValidSample = true;
+    if (!simSensorFault) {
+      sensorHealthy = true;
+    }
+
     if (last_ms > 0 && (now_ms - last_ms) > 60) {
       buf_idx = 0;
     }
@@ -258,9 +550,14 @@ void loop() {
       Serial.print(a_std, 4);
       Serial.print(",gyro_std=");
       Serial.println(g_std, 2);
+      if (!simMode) {
+        applyProtectionPrediction(pred, false);
+      }
       sendTelemetryTcp(now_ms, pred, CLASS_NAMES[pred], a_std, g_std);
       buf_idx = 0;
     }
+  } else if ((millis() - lastValidSampleMs) >= SENSOR_FAULT_TIMEOUT_MS) {
+    enterSensorFault(false);
   }
 
   delay(20);

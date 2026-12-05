@@ -5,6 +5,8 @@ import com.edgeguard.analytics.DefaultSeverityCalculator;
 import com.edgeguard.analytics.TelemetryMonitor;
 import com.edgeguard.config.RmiConfig;
 import com.edgeguard.model.ClassificationEvent;
+import com.edgeguard.model.MotorProtectionStatus.MotorStatus;
+import com.edgeguard.model.MotorProtectionStatus.ProtectionState;
 import com.edgeguard.model.VibrationClass;
 import com.edgeguard.model.VibrationReading;
 import com.edgeguard.persistence.SqliteConnectionProvider;
@@ -132,6 +134,47 @@ class RmiBridgeIntegrationTest {
             }
         } finally {
             firstServer.close();
+        }
+    }
+
+    @Test
+    void routesStatusFramesToUpdateMotorStatusWithoutPersistingReadings() throws Exception {
+        RmiConfig rmiConfig = new RmiConfig("127.0.0.1", rmiPort, serviceName);
+
+        try (CollisionAlertServer server = new CollisionAlertServer(
+                rmiPort, serviceName, monitor, repository, processingService);
+             Esp32RmiBridge bridge = new Esp32RmiBridge("127.0.0.1", 0, rmiConfig)) {
+
+            server.start();
+            bridge.start();
+
+            sendCsvLines(bridge.getTcpPort(), "STATUS,15420,OFF,SENSOR_FAULT,0,1");
+
+            Registry registry = LocateRegistry.getRegistry("127.0.0.1", rmiPort);
+            CollisionAlertService remoteClient = (CollisionAlertService) registry.lookup(serviceName);
+
+            awaitCondition(() -> {
+                try {
+                    return remoteClient.getLiveSnapshot(10, 10).latestMotorStatus() != null;
+                } catch (Exception e) {
+                    return false;
+                }
+            }, Duration.ofSeconds(3));
+
+            DashboardSnapshot snapshot = remoteClient.getLiveSnapshot(10, 10);
+            assertNotNull(snapshot.latestMotorStatus());
+            assertNotNull(snapshot.latestMotorStatusUpdatedAt());
+            assertEquals(MotorStatus.OFF, snapshot.latestMotorStatus().motorStatus());
+            assertEquals(ProtectionState.SENSOR_FAULT, snapshot.latestMotorStatus().protectionState());
+            assertEquals(0, snapshot.latestMotorStatus().pwm());
+            assertTrue(snapshot.latestMotorStatus().latched());
+
+            // STATUS frames must not create readings, events, or counts.
+            assertTrue(snapshot.recentReadings().isEmpty());
+            assertTrue(snapshot.topSeverityEvents().isEmpty());
+            assertNull(snapshot.latestEvent());
+            assertEquals(0L, totalCount(remoteClient.getPersistedClassificationCounts()));
+            assertTrue(remoteClient.getHistoricalReadings(10).isEmpty());
         }
     }
 

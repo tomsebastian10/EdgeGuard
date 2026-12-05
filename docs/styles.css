@@ -293,8 +293,77 @@ h1 {
   color: #cbd5e1;
 }
 
-.counts-section {
+.counts-section,
+.protection-section {
   margin-bottom: 16px;
+}
+
+.protection-section[data-stale="true"] {
+  border-color: rgba(245, 158, 11, 0.5);
+}
+
+.protection-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.protection-tile {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.protection-value {
+  font-family: var(--mono);
+  font-size: 1.05rem;
+  font-weight: 700;
+}
+
+.protection-badge {
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 0.85rem;
+  font-weight: 700;
+  background: var(--baseline-bg);
+  color: #cbd5e1;
+}
+
+.protection-tile[data-state="normal"] {
+  border-color: rgba(34, 197, 94, 0.45);
+}
+.protection-tile[data-state="normal"] .protection-badge {
+  background: var(--normal-bg);
+  color: #4ade80;
+}
+
+.protection-tile[data-state="warning"] {
+  border-color: rgba(245, 158, 11, 0.5);
+}
+.protection-tile[data-state="warning"] .protection-badge {
+  background: var(--warn-bg);
+  color: #fbbf24;
+}
+
+.protection-tile[data-state="danger"] {
+  border-color: rgba(239, 68, 68, 0.65);
+}
+.protection-tile[data-state="danger"] .protection-badge {
+  background: var(--abnormal-bg);
+  color: #f87171;
+}
+
+.protection-tile[data-state="neutral"] .protection-badge,
+.protection-tile[data-state="waiting"] .protection-badge {
+  background: var(--baseline-bg);
+  color: #cbd5e1;
 }
 
 .section-header {
@@ -424,7 +493,8 @@ tbody tr.empty-row td {
 }
 
 @media (max-width: 1024px) {
-  .kpi-grid {
+  .kpi-grid,
+  .protection-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .tables-grid {
@@ -434,6 +504,7 @@ tbody tr.empty-row td {
 
 @media (max-width: 640px) {
   .kpi-grid,
+  .protection-grid,
   .counts-grid {
     grid-template-columns: 1fr;
   }

@@ -7,6 +7,7 @@ import com.edgeguard.analytics.TelemetryMonitor;
 import com.edgeguard.config.AppConfig;
 import com.edgeguard.config.RmiConfig;
 import com.edgeguard.model.ClassificationEvent;
+import com.edgeguard.model.MotorProtectionStatus;
 import com.edgeguard.model.TelemetryPacket;
 import com.edgeguard.model.VibrationClass;
 import com.edgeguard.model.VibrationReading;
@@ -24,6 +25,8 @@ import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
 import java.rmi.server.UnicastRemoteObject;
+import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -48,11 +51,14 @@ public final class CollisionAlertServer implements CollisionAlertService, AutoCl
     private final TelemetryRepository repository;
     private final TelemetryProcessingService processingService;
     private final WebConfig webConfig;
+    private final Clock clock;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile Registry registry;
     private volatile EdgeGuardHttpServer httpServer;
     private volatile ClassificationEvent latestEvent;
+    private volatile MotorProtectionStatus latestMotorStatus;
+    private volatile Instant latestMotorStatusUpdatedAt;
 
     public CollisionAlertServer(
             int rmiPort,
@@ -70,6 +76,17 @@ public final class CollisionAlertServer implements CollisionAlertService, AutoCl
             TelemetryRepository repository,
             TelemetryProcessingService processingService,
             WebConfig webConfig) {
+        this(rmiPort, serviceName, monitor, repository, processingService, webConfig, Clock.systemUTC());
+    }
+
+    public CollisionAlertServer(
+            int rmiPort,
+            String serviceName,
+            TelemetryMonitor monitor,
+            TelemetryRepository repository,
+            TelemetryProcessingService processingService,
+            WebConfig webConfig,
+            Clock clock) {
         if (rmiPort < 1 || rmiPort > 65535) {
             throw new IllegalArgumentException("rmiPort must be between 1 and 65535: " + rmiPort);
         }
@@ -83,6 +100,7 @@ public final class CollisionAlertServer implements CollisionAlertService, AutoCl
         this.repository = Objects.requireNonNull(repository, "repository must not be null");
         this.processingService = Objects.requireNonNull(processingService, "processingService must not be null");
         this.webConfig = webConfig;
+        this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
     /**
@@ -140,7 +158,23 @@ public final class CollisionAlertServer implements CollisionAlertService, AutoCl
         }
         ClassificationEvent scored = processingService.processAndSave(packet);
         this.latestEvent = scored;
+        if (packet.motorStatus() != null) {
+            recordMotorStatus(packet.motorStatus());
+        }
         return scored;
+    }
+
+    @Override
+    public void updateMotorStatus(MotorProtectionStatus status) throws RemoteException {
+        if (status == null) {
+            throw new IllegalArgumentException("status must not be null");
+        }
+        recordMotorStatus(status);
+    }
+
+    private void recordMotorStatus(MotorProtectionStatus status) {
+        this.latestMotorStatus = status;
+        this.latestMotorStatusUpdatedAt = Instant.now(clock);
     }
 
     @Override
@@ -164,7 +198,9 @@ public final class CollisionAlertServer implements CollisionAlertService, AutoCl
                 recentSlice,
                 topSlice,
                 monitor.getClassificationCounts(),
-                latestEvent
+                latestEvent,
+                latestMotorStatus,
+                latestMotorStatusUpdatedAt
         );
     }
 

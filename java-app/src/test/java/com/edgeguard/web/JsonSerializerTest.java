@@ -1,6 +1,9 @@
 package com.edgeguard.web;
 
 import com.edgeguard.model.ClassificationEvent;
+import com.edgeguard.model.MotorProtectionStatus;
+import com.edgeguard.model.MotorProtectionStatus.MotorStatus;
+import com.edgeguard.model.MotorProtectionStatus.ProtectionState;
 import com.edgeguard.model.VibrationClass;
 import com.edgeguard.model.VibrationReading;
 import com.edgeguard.rmi.DashboardSnapshot;
@@ -40,17 +43,33 @@ class JsonSerializerTest {
         String countsJson = JsonSerializer.toJson(Map.of(VibrationClass.ABNORMAL, 3L));
         assertEquals("{\"BASELINE\":0,\"NORMAL\":0,\"ABNORMAL\":3}", countsJson);
 
+        MotorProtectionStatus motor = new MotorProtectionStatus(
+                MotorStatus.RUNNING, ProtectionState.WARNING, 95, false);
         DashboardSnapshot snapshot = new DashboardSnapshot(
+                List.of(reading),
+                List.of(scored),
+                Map.of(VibrationClass.ABNORMAL, 1L),
+                scored,
+                motor,
+                NOW
+        );
+        String snapshotJson = JsonSerializer.toJson(snapshot);
+        assertTrue(snapshotJson.contains("\"latestEvent\":{"));
+        assertTrue(snapshotJson.contains("\"latestMotorStatus\":{\"motorStatus\":\"RUNNING\",\"protectionState\":\"WARNING\",\"pwm\":95,\"latched\":false}"));
+        assertTrue(snapshotJson.contains("\"latestMotorStatusUpdatedAt\":\"2026-12-05T02:40:00Z\""));
+        assertTrue(snapshotJson.contains("\"recentReadings\":[{"));
+        assertTrue(snapshotJson.contains("\"topSeverityEvents\":[{"));
+        assertTrue(snapshotJson.contains("\"classificationCounts\":{\"BASELINE\":0,\"NORMAL\":0,\"ABNORMAL\":1}"));
+
+        DashboardSnapshot withoutMotor = new DashboardSnapshot(
                 List.of(reading),
                 List.of(scored),
                 Map.of(VibrationClass.ABNORMAL, 1L),
                 scored
         );
-        String snapshotJson = JsonSerializer.toJson(snapshot);
-        assertTrue(snapshotJson.contains("\"latestEvent\":{"));
-        assertTrue(snapshotJson.contains("\"recentReadings\":[{"));
-        assertTrue(snapshotJson.contains("\"topSeverityEvents\":[{"));
-        assertTrue(snapshotJson.contains("\"classificationCounts\":{\"BASELINE\":0,\"NORMAL\":0,\"ABNORMAL\":1}"));
+        String withoutMotorJson = JsonSerializer.toJson(withoutMotor);
+        assertTrue(withoutMotorJson.contains("\"latestMotorStatus\":null"));
+        assertTrue(withoutMotorJson.contains("\"latestMotorStatusUpdatedAt\":null"));
     }
 
     @Test

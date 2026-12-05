@@ -75,6 +75,31 @@
         </article>
       </section>
 
+      <section class="protection-section card" id="motor-protection-section" data-stale="false" aria-label="Motor protection status">
+        <div class="section-header">
+          <h2>Motor Protection</h2>
+          <span class="section-note" id="motor-telemetry-note">Waiting for motor telemetry</span>
+        </div>
+        <div class="protection-grid">
+          <div class="protection-tile" id="motor-status-tile" data-state="waiting">
+            <span class="count-label">Motor Status</span>
+            <span class="protection-badge" id="motor-status-value">—</span>
+          </div>
+          <div class="protection-tile" id="protection-state-tile" data-state="waiting">
+            <span class="count-label">Protection State</span>
+            <span class="protection-badge" id="protection-state-value">—</span>
+          </div>
+          <div class="protection-tile" id="motor-pwm-tile" data-state="waiting">
+            <span class="count-label">PWM Duty</span>
+            <span class="protection-value" id="motor-pwm-value">—</span>
+          </div>
+          <div class="protection-tile" id="motor-latch-tile" data-state="waiting">
+            <span class="count-label">Protection Latch</span>
+            <span class="protection-badge" id="motor-latch-value">—</span>
+          </div>
+        </div>
+      </section>
+
       <section class="counts-section card" aria-label="Classification counts">
         <div class="section-header">
           <h2>Classification Counts</h2>

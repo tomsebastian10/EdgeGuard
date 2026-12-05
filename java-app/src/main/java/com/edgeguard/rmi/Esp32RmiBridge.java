@@ -6,6 +6,7 @@ import com.edgeguard.ingest.CsvTelemetryParser;
 import com.edgeguard.ingest.TcpTelemetryServer;
 import com.edgeguard.ingest.TelemetryListener;
 import com.edgeguard.ingest.TelemetryParser;
+import com.edgeguard.model.MotorProtectionStatus;
 import com.edgeguard.model.TelemetryPacket;
 
 import java.io.IOException;
@@ -40,7 +41,7 @@ public final class Esp32RmiBridge implements TelemetryListener, AutoCloseable {
     public Esp32RmiBridge(String bindAddress, int tcpPort, TelemetryParser parser, RmiConfig rmiConfig) {
         this.rmiConfig = Objects.requireNonNull(rmiConfig, "rmiConfig must not be null");
         Objects.requireNonNull(parser, "parser must not be null");
-        this.tcpServer = new TcpTelemetryServer(bindAddress, tcpPort, parser, this);
+        this.tcpServer = new TcpTelemetryServer(bindAddress, tcpPort, parser, this, this::onMotorStatus);
     }
 
     /**
@@ -69,27 +70,42 @@ public final class Esp32RmiBridge implements TelemetryListener, AutoCloseable {
     @Override
     public void onTelemetry(TelemetryPacket packet) {
         Objects.requireNonNull(packet, "packet must not be null");
+        invokeWithRmiRetry(
+                service -> service.submitTelemetry(packet),
+                "telemetry packet time_ms=" + packet.reading().timeMs()
+                        + " class=" + packet.event().vibrationClass());
+    }
 
+    public void onMotorStatus(MotorProtectionStatus status) {
+        Objects.requireNonNull(status, "status must not be null");
+        invokeWithRmiRetry(
+                service -> service.updateMotorStatus(status),
+                "motor status state=" + status.protectionState() + " pwm=" + status.pwm());
+    }
+
+    @FunctionalInterface
+    private interface RmiCall {
+        void call(CollisionAlertService service) throws RemoteException;
+    }
+
+    private void invokeWithRmiRetry(RmiCall rmiCall, String description) {
         try {
             CollisionAlertService service = getOrLookupService();
-            service.submitTelemetry(packet);
+            rmiCall.call(service);
             return;
         } catch (RemoteException | NotBoundException firstFailure) {
             LOGGER.log(Level.WARNING,
-                    "RMI forwarding failed for time_ms=" + packet.reading().timeMs()
-                            + "; attempting RMI re-lookup and retry",
+                    "RMI forwarding failed for " + description + "; attempting RMI re-lookup and retry",
                     firstFailure);
             invalidateStub();
         }
 
         try {
             CollisionAlertService refreshed = refreshRemoteService();
-            refreshed.submitTelemetry(packet);
+            rmiCall.call(refreshed);
         } catch (RemoteException | NotBoundException retryFailure) {
             LOGGER.log(Level.SEVERE,
-                    "Failed to forward telemetry packet time_ms=" + packet.reading().timeMs()
-                            + " class=" + packet.event().vibrationClass()
-                            + " after RMI re-lookup",
+                    "Failed to forward " + description + " after RMI re-lookup",
                     retryFailure);
         }
     }
