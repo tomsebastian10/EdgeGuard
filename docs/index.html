@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>EdgeGuard — TinyML Vibration &amp; Collision Alert Dashboard</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="top-bar">
+      <div class="brand">
+        <div class="brand-row">
+          <span class="brand-mark" aria-hidden="true">EG</span>
+          <div>
+            <h1>EdgeGuard</h1>
+            <p class="subtitle">ESP32 + MPU6050 TinyML Vibration &amp; Collision Alert Monitor</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="status-cluster" aria-label="System connection status">
+        <div class="status-pill" id="backend-status-pill" data-state="loading">
+          <span class="pill-label">Backend API</span>
+          <span class="pill-value" id="backend-status-text">CONNECTING</span>
+        </div>
+        <div class="status-pill" id="esp32-status-pill" data-state="waiting">
+          <span class="pill-label">ESP32 Telemetry</span>
+          <span class="pill-value" id="esp32-status-text">WAITING FOR DATA</span>
+        </div>
+      </div>
+    </header>
+
+    <section class="config-bar" aria-label="Backend API configuration">
+      <form id="api-config-form" class="config-form">
+        <label for="api-base-input">API Base URL</label>
+        <input
+          id="api-base-input"
+          name="apiBase"
+          type="url"
+          placeholder="https://your-backend-domain or http://localhost:8080"
+          autocomplete="off"
+          spellcheck="false"
+        >
+        <button type="submit" class="btn btn-primary">Connect</button>
+        <button type="button" id="refresh-now-btn" class="btn btn-secondary">Refresh</button>
+      </form>
+      <p id="config-notice" class="notice" role="status" hidden></p>
+    </section>
+
+    <main>
+      <section class="kpi-grid" aria-label="Live telemetry summary">
+        <article class="card kpi-card" id="classification-card" data-class="WAITING">
+          <h2 class="card-title">Latest Classification</h2>
+          <div class="classification-badge" id="latest-class">WAITING FOR DATA</div>
+          <p class="card-meta" id="latest-event-time">No inference window received yet</p>
+        </article>
+
+        <article class="card kpi-card">
+          <h2 class="card-title">Latest Severity Score</h2>
+          <div class="kpi-value" id="latest-severity">—</div>
+          <p class="card-meta">Computed by Java SeverityCalculator</p>
+        </article>
+
+        <article class="card kpi-card">
+          <h2 class="card-title">Acceleration Std (<code>acc_std</code>)</h2>
+          <div class="kpi-value" id="latest-acc-std">—</div>
+          <p class="card-meta">Unit: g (32-sample window)</p>
+        </article>
+
+        <article class="card kpi-card">
+          <h2 class="card-title">Gyroscope Std (<code>gyro_std</code>)</h2>
+          <div class="kpi-value" id="latest-gyro-std">—</div>
+          <p class="card-meta">Unit: deg/s (32-sample window)</p>
+        </article>
+      </section>
+
+      <section class="counts-section card" aria-label="Classification counts">
+        <div class="section-header">
+          <h2>Classification Counts</h2>
+          <span class="section-note" id="counts-source-note">Persisted SQLite totals</span>
+        </div>
+        <div class="counts-grid">
+          <div class="count-tile" data-class="BASELINE">
+            <span class="count-label">BASELINE (0)</span>
+            <span class="count-value" id="count-baseline">0</span>
+          </div>
+          <div class="count-tile" data-class="NORMAL">
+            <span class="count-label">NORMAL (1)</span>
+            <span class="count-value" id="count-normal">0</span>
+          </div>
+          <div class="count-tile" data-class="ABNORMAL">
+            <span class="count-label">ABNORMAL (2)</span>
+            <span class="count-value" id="count-abnormal">0</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="tables-grid" aria-label="Telemetry history">
+        <article class="card table-card">
+          <div class="section-header">
+            <h2>Recent Sensor Readings</h2>
+            <span class="section-note">Latest 50 windows</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Device Time (ms)</th>
+                  <th scope="col">acc_std (g)</th>
+                  <th scope="col">gyro_std (deg/s)</th>
+                  <th scope="col">Received At</th>
+                </tr>
+              </thead>
+              <tbody id="readings-tbody">
+                <tr class="empty-row">
+                  <td colspan="4">Loading sensor readings…</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="card table-card">
+          <div class="section-header">
+            <h2>Historical Top-Severity Events</h2>
+            <span class="section-note">Top 20 by severity</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Device Time (ms)</th>
+                  <th scope="col">Class</th>
+                  <th scope="col">Severity</th>
+                  <th scope="col">Received At</th>
+                </tr>
+              </thead>
+              <tbody id="events-tbody">
+                <tr class="empty-row">
+                  <td colspan="4">Loading severity events…</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+    </main>
+
+    <footer class="footer-bar">
+      <span id="last-refresh">Last successful refresh: —</span>
+      <span id="stale-threshold-note">Auto-refresh: 1.5s · ESP32 stale threshold: 5s</span>
+    </footer>
+  </div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,361 @@
+(() => {
+  const REFRESH_INTERVAL_MS = 1500;
+  const REQUEST_TIMEOUT_MS = 3000;
+  const DEFAULT_STALE_THRESHOLD_MS = 5000;
+  const STORAGE_KEY = "edgeguard_api_base";
+
+  const elements = {
+    backendPill: document.getElementById("backend-status-pill"),
+    backendText: document.getElementById("backend-status-text"),
+    esp32Pill: document.getElementById("esp32-status-pill"),
+    esp32Text: document.getElementById("esp32-status-text"),
+    configForm: document.getElementById("api-config-form"),
+    apiInput: document.getElementById("api-base-input"),
+    refreshBtn: document.getElementById("refresh-now-btn"),
+    configNotice: document.getElementById("config-notice"),
+    classCard: document.getElementById("classification-card"),
+    latestClass: document.getElementById("latest-class"),
+    latestEventTime: document.getElementById("latest-event-time"),
+    latestSeverity: document.getElementById("latest-severity"),
+    latestAccStd: document.getElementById("latest-acc-std"),
+    latestGyroStd: document.getElementById("latest-gyro-std"),
+    countBaseline: document.getElementById("count-baseline"),
+    countNormal: document.getElementById("count-normal"),
+    countAbnormal: document.getElementById("count-abnormal"),
+    readingsTbody: document.getElementById("readings-tbody"),
+    eventsTbody: document.getElementById("events-tbody"),
+    lastRefresh: document.getElementById("last-refresh"),
+  };
+
+  let inFlight = false;
+  let hasSuccessfulData = false;
+  let lastReadingTimestampMs = null;
+
+  function normalizeBaseUrl(raw) {
+    if (!raw || typeof raw !== "string") {
+      return "";
+    }
+    const trimmed = raw.trim().replace(/\/+$/, "");
+    if (!trimmed) {
+      return "";
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return "";
+      }
+      return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+    } catch {
+      return "";
+    }
+  }
+
+  function resolveInitialApiBase() {
+    const params = new URLSearchParams(window.location.search);
+    const fromQuery = normalizeBaseUrl(params.get("api"));
+    if (fromQuery) {
+      localStorage.setItem(STORAGE_KEY, fromQuery);
+      return fromQuery;
+    }
+
+    const fromStorage = normalizeBaseUrl(localStorage.getItem(STORAGE_KEY));
+    if (fromStorage) {
+      return fromStorage;
+    }
+
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      return "http://localhost:8080";
+    }
+    return "";
+  }
+
+  function resolveStaleThresholdMs() {
+    const params = new URLSearchParams(window.location.search);
+    const parsed = Number(params.get("staleMs"));
+    if (Number.isFinite(parsed) && parsed >= 1000) {
+      return parsed;
+    }
+    return DEFAULT_STALE_THRESHOLD_MS;
+  }
+
+  const staleThresholdMs = resolveStaleThresholdMs();
+  let apiBase = resolveInitialApiBase();
+  elements.apiInput.value = apiBase;
+
+  function showNotice(message, isError = false) {
+    if (!message) {
+      elements.configNotice.hidden = true;
+      elements.configNotice.textContent = "";
+      elements.configNotice.classList.remove("notice-error");
+      return;
+    }
+    elements.configNotice.hidden = false;
+    elements.configNotice.textContent = message;
+    elements.configNotice.classList.toggle("notice-error", isError);
+  }
+
+  function setBackendStatus(state, text) {
+    elements.backendPill.dataset.state = state;
+    elements.backendText.textContent = text;
+  }
+
+  function setEsp32Status(state, text) {
+    elements.esp32Pill.dataset.state = state;
+    elements.esp32Text.textContent = text;
+  }
+
+  async function fetchJson(path) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${apiBase}${path}`, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} on ${path}`);
+      }
+      return await response.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function formatTimestamp(isoString) {
+    if (!isoString) {
+      return "—";
+    }
+    const ms = Date.parse(isoString);
+    if (!Number.isFinite(ms)) {
+      return String(isoString);
+    }
+    return new Date(ms).toLocaleTimeString([], {
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  }
+
+  function formatNumber(value, decimals) {
+    return typeof value === "number" && Number.isFinite(value)
+      ? value.toFixed(decimals)
+      : "—";
+  }
+
+  function updateEsp32Freshness(latestReceivedIso) {
+    if (!latestReceivedIso) {
+      lastReadingTimestampMs = null;
+      setEsp32Status("waiting", "WAITING FOR DATA");
+      return;
+    }
+    const parsedMs = Date.parse(latestReceivedIso);
+    if (!Number.isFinite(parsedMs)) {
+      setEsp32Status("waiting", "WAITING FOR DATA");
+      return;
+    }
+    lastReadingTimestampMs = parsedMs;
+    const ageMs = Date.now() - parsedMs;
+    if (ageMs <= staleThresholdMs) {
+      setEsp32Status("online", "ONLINE");
+    } else {
+      setEsp32Status("stale", `STALE (${Math.round(ageMs / 1000)}s)`);
+    }
+  }
+
+  function renderReadingsTable(readings) {
+    const tbody = elements.readingsTbody;
+    tbody.replaceChildren();
+    if (!Array.isArray(readings) || readings.length === 0) {
+      const tr = document.createElement("tr");
+      tr.className = "empty-row";
+      const td = document.createElement("td");
+      td.colSpan = 4;
+      td.textContent = "No sensor readings recorded yet.";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    for (const r of readings) {
+      const tr = document.createElement("tr");
+      const cells = [
+        r && r.timeMs !== undefined ? String(r.timeMs) : "—",
+        formatNumber(r?.accStd, 4),
+        formatNumber(r?.gyroStd, 2),
+        formatTimestamp(r?.receivedAt),
+      ];
+      for (const text of cells) {
+        const td = document.createElement("td");
+        td.textContent = text;
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderEventsTable(events) {
+    const tbody = elements.eventsTbody;
+    tbody.replaceChildren();
+    if (!Array.isArray(events) || events.length === 0) {
+      const tr = document.createElement("tr");
+      tr.className = "empty-row";
+      const td = document.createElement("td");
+      td.colSpan = 4;
+      td.textContent = "No classification events recorded yet.";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    for (const ev of events) {
+      const tr = document.createElement("tr");
+      const cls = typeof ev?.vibrationClass === "string" ? ev.vibrationClass : "UNKNOWN";
+      if (cls === "ABNORMAL") {
+        tr.className = "row-abnormal";
+      } else if (cls === "NORMAL") {
+        tr.className = "row-normal";
+      }
+
+      const cells = [
+        ev && ev.timeMs !== undefined ? String(ev.timeMs) : "—",
+        cls,
+        formatNumber(ev?.severityScore, 2),
+        formatTimestamp(ev?.receivedAt),
+      ];
+      cells.forEach((text, idx) => {
+        const td = document.createElement("td");
+        if (idx === 1) {
+          td.className = "class-cell";
+        }
+        td.textContent = text;
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderDashboard(live, readings, topEvents, counts) {
+    const latestEvent = live?.latestEvent ?? (Array.isArray(topEvents) && topEvents.length > 0 ? null : null);
+    const liveReadings = Array.isArray(live?.recentReadings) ? live.recentReadings : [];
+    const newestReading =
+      liveReadings.length > 0
+        ? liveReadings[liveReadings.length - 1]
+        : Array.isArray(readings) && readings.length > 0
+          ? readings[0]
+          : null;
+
+    if (latestEvent && typeof latestEvent.vibrationClass === "string") {
+      elements.classCard.dataset.class = latestEvent.vibrationClass;
+      elements.latestClass.textContent = latestEvent.vibrationClass;
+      elements.latestSeverity.textContent = formatNumber(latestEvent.severityScore, 2);
+      elements.latestEventTime.textContent =
+        `Device time ${latestEvent.timeMs ?? "—"} ms · ${formatTimestamp(latestEvent.receivedAt)}`;
+    } else {
+      elements.classCard.dataset.class = "WAITING";
+      elements.latestClass.textContent = "WAITING FOR DATA";
+      elements.latestSeverity.textContent = "—";
+      elements.latestEventTime.textContent = "No inference window received yet";
+    }
+
+    elements.latestAccStd.textContent = formatNumber(newestReading?.accStd, 4);
+    elements.latestGyroStd.textContent = formatNumber(newestReading?.gyroStd, 2);
+
+    const safeCounts = counts && typeof counts === "object" ? counts : {};
+    elements.countBaseline.textContent = String(safeCounts.BASELINE ?? 0);
+    elements.countNormal.textContent = String(safeCounts.NORMAL ?? 0);
+    elements.countAbnormal.textContent = String(safeCounts.ABNORMAL ?? 0);
+
+    renderReadingsTable(readings);
+    renderEventsTable(topEvents);
+    updateEsp32Freshness(newestReading?.receivedAt ?? latestEvent?.receivedAt ?? null);
+
+    hasSuccessfulData = true;
+    elements.lastRefresh.textContent = `Last successful refresh: ${new Date().toLocaleTimeString()}`;
+  }
+
+  async function refreshDashboard() {
+    if (inFlight) {
+      return;
+    }
+
+    if (!apiBase) {
+      setBackendStatus("offline", "NOT CONFIGURED");
+      setEsp32Status("waiting", "WAITING FOR DATA");
+      showNotice(
+        "Backend API URL is not configured. Enter your HTTPS backend URL above (e.g., ?api=https://your-host) or run locally on http://localhost:8080.",
+        false
+      );
+      if (!hasSuccessfulData) {
+        renderReadingsTable([]);
+        renderEventsTable([]);
+      }
+      return;
+    }
+
+    if (window.location.protocol === "https:" && apiBase.startsWith("http://")) {
+      setBackendStatus("offline", "BLOCKED (HTTP)");
+      showNotice(
+        "Mixed-content restriction: this HTTPS page cannot call a plain http:// backend. Configure an https:// backend URL.",
+        true
+      );
+      return;
+    }
+
+    inFlight = true;
+    try {
+      const health = await fetchJson("/api/health");
+      if (health?.status !== "ok") {
+        throw new Error("Unexpected /api/health response");
+      }
+
+      const [live, readings, topEvents, counts] = await Promise.all([
+        fetchJson("/api/live?recentLimit=30&topLimit=20"),
+        fetchJson("/api/readings?limit=50"),
+        fetchJson("/api/events/top?limit=20"),
+        fetchJson("/api/counts"),
+      ]);
+
+      setBackendStatus("online", "CONNECTED");
+      showNotice("");
+      renderDashboard(live, readings, topEvents, counts);
+    } catch (err) {
+      setBackendStatus("offline", "DISCONNECTED");
+      if (lastReadingTimestampMs !== null) {
+        setEsp32Status("stale", "STALE (BACKEND OFFLINE)");
+      }
+      showNotice(
+        `Unable to reach backend at ${apiBase} (${err.message}). Retaining last known values and retrying…`,
+        true
+      );
+      if (!hasSuccessfulData) {
+        renderReadingsTable([]);
+        renderEventsTable([]);
+      }
+    } finally {
+      inFlight = false;
+    }
+  }
+
+  elements.configForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const normalized = normalizeBaseUrl(elements.apiInput.value);
+    if (!normalized) {
+      showNotice("Please enter a valid http:// or https:// backend URL.", true);
+      return;
+    }
+    apiBase = normalized;
+    elements.apiInput.value = apiBase;
+    localStorage.setItem(STORAGE_KEY, apiBase);
+    refreshDashboard();
+  });
+
+  elements.refreshBtn.addEventListener("click", () => {
+    refreshDashboard();
+  });
+
+  refreshDashboard();
+  setInterval(refreshDashboard, REFRESH_INTERVAL_MS);
+})();
