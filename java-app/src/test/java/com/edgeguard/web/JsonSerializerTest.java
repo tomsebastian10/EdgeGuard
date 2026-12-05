@@ -1,0 +1,62 @@
+package com.edgeguard.web;
+
+import com.edgeguard.model.ClassificationEvent;
+import com.edgeguard.model.VibrationClass;
+import com.edgeguard.model.VibrationReading;
+import com.edgeguard.rmi.DashboardSnapshot;
+import org.junit.jupiter.api.Test;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class JsonSerializerTest {
+
+    private static final Instant NOW = Instant.parse("2026-12-05T02:40:00Z");
+
+    @Test
+    void serializesReadingEventCountsAndSnapshot() {
+        VibrationReading reading = new VibrationReading(1000L, 0.14, 10.5, NOW);
+        ClassificationEvent scored = new ClassificationEvent(1000L, VibrationClass.ABNORMAL, NOW, 63.3);
+        ClassificationEvent unscored = new ClassificationEvent(2000L, VibrationClass.NORMAL, NOW);
+
+        String readingJson = JsonSerializer.toJson(reading);
+        assertTrue(readingJson.contains("\"timeMs\":1000"));
+        assertTrue(readingJson.contains("\"accStd\":0.14"));
+        assertTrue(readingJson.contains("\"gyroStd\":10.5"));
+        assertTrue(readingJson.contains("\"receivedAt\":\"2026-12-05T02:40:00Z\""));
+
+        String scoredJson = JsonSerializer.toJson(scored);
+        assertTrue(scoredJson.contains("\"vibrationClass\":\"ABNORMAL\""));
+        assertTrue(scoredJson.contains("\"classId\":2"));
+        assertTrue(scoredJson.contains("\"label\":\"abnormal\""));
+        assertTrue(scoredJson.contains("\"severityScore\":63.3"));
+
+        String unscoredJson = JsonSerializer.toJson(unscored);
+        assertTrue(unscoredJson.contains("\"severityScore\":null"));
+
+        String countsJson = JsonSerializer.toJson(Map.of(VibrationClass.ABNORMAL, 3L));
+        assertEquals("{\"BASELINE\":0,\"NORMAL\":0,\"ABNORMAL\":3}", countsJson);
+
+        DashboardSnapshot snapshot = new DashboardSnapshot(
+                List.of(reading),
+                List.of(scored),
+                Map.of(VibrationClass.ABNORMAL, 1L),
+                scored
+        );
+        String snapshotJson = JsonSerializer.toJson(snapshot);
+        assertTrue(snapshotJson.contains("\"latestEvent\":{"));
+        assertTrue(snapshotJson.contains("\"recentReadings\":[{"));
+        assertTrue(snapshotJson.contains("\"topSeverityEvents\":[{"));
+        assertTrue(snapshotJson.contains("\"classificationCounts\":{\"BASELINE\":0,\"NORMAL\":0,\"ABNORMAL\":1}"));
+    }
+
+    @Test
+    void escapesJsonErrorStringsSafely() {
+        String json = JsonSerializer.error("Bad \"param\"\nline\\1");
+        assertEquals("{\"error\":\"Bad \\\"param\\\"\\nline\\\\1\"}", json);
+    }
+}
+

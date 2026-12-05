@@ -1,0 +1,25 @@
+services:
+  edgeguard-backend:
+    build:
+      context: ./java-app
+      dockerfile: Dockerfile
+    container_name: edgeguard-backend
+    ports:
+      - "8080:8080"
+      - "5050:5050"
+    volumes:
+      - edgeguard-data:/app/data
+    environment:
+      EDGEGUARD_DB_PATH: /app/data/edgeguard.db
+      EDGEGUARD_HTTP_BIND: 0.0.0.0
+      EDGEGUARD_HTTP_PORT: "8080"
+      EDGEGUARD_BIND_ADDRESS: 0.0.0.0
+      EDGEGUARD_PORT: "5050"
+      EDGEGUARD_RMI_HOST: 127.0.0.1
+      EDGEGUARD_RMI_PORT: "1099"
+      EDGEGUARD_CORS_ORIGINS: ${EDGEGUARD_CORS_ORIGINS:-https://tomsebastian10.github.io,http://localhost:8080,http://127.0.0.1:8080}
+    restart: unless-stopped
+
+volumes:
+  edgeguard-data:
+

@@ -1,0 +1,12 @@
+# Local ESP32 Wi-Fi credentials (never commit)
+secrets.h
+firmware/**/secrets.h
+
+# Local Java build outputs and SQLite database files
+java-app/target/
+java-app/data/
+*.db
+*.db-journal
+*.db-wal
+.env
+
